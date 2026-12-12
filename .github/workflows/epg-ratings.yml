@@ -1,0 +1,43 @@
+# Пример GitHub Actions workflow для ежедневной обработки EPG.
+# Расписание cron указано в UTC: 01:30 UTC = 04:30 по Москве.
+name: EPG Kinoratings
+
+on:
+  schedule:
+    - cron: "30 1 * * *"
+  # ручной запуск из вкладки Actions -> Run workflow
+  workflow_dispatch: {}
+
+jobs:
+  epg-ratings:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Накопленная БД с рейтингами между запусками (автоматически сохраняется в конце job)
+      - name: Cache ratings.db
+        uses: actions/cache@v4
+        with:
+          path: ratings.db
+          key: epg-ratings-db-${{ runner.os }}
+
+      # Качаем свежий EPG с epg.one и обрабатываем его.
+      # Ключ(и) API — в Secrets репозитория:
+      #   KINOPOISK_API_KEYS = "ключ1, ключ2, ..." (несколько аккаунтов через запятую)
+      # Дневной бюджет = число_ключей × 500 запросов. Для экономии лимита можно
+      # добавить --kp-only (тогда KP-рейтинги без IMDB и вдвое меньше запросов).
+      - name: Process EPG
+        env:
+          KINOPOISK_API_KEYS: ${{ secrets.KINOPOISK_API_KEYS }}
+        run: python epg_rating.py --refresh --output epg_rated.xml.gz
+
+      # Готовый архив доступен в Artifacts (или замените на публикацию/коммит)
+      - name: Upload result
+        uses: actions/upload-artifact@v4
+        with:
+          name: epg-rated
+          path: epg_rated.xml.gz

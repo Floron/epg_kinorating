@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+
+# локальная БД с накопленными рейтингами (по желанию можно закоммитить)
+ratings.db
+# ключ API в открытом виде
+config.json
+
+# выходной архив (результат обработки)
+epg_rated.xml.gz
+epg.xml.gz
+/epg.xml
+/epg_rated.xml

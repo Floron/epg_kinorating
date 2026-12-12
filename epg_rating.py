@@ -730,7 +730,7 @@ def main(argv=None):
                     help="выходной архив (по умолчанию <имя>_rated.xml.gz)")
     ap.add_argument("--inplace", action="store_true",
                     help="записать результат поверх входного файла")
-    ap.add_argument("--playlist", default=DEFAULT_PLAYLIST,
+    ap.add_argument("--playlist", default=None,
                     help=f"m3u8 плейлист (по умолчанию {DEFAULT_PLAYLIST})")
     ap.add_argument("--db", default=DEFAULT_DB,
                     help=f"файл SQLite БД (по умолчанию {DEFAULT_DB})")
@@ -783,12 +783,20 @@ def main(argv=None):
         print(f"-- API-ключей: {len(keys)} (источник: {key_src}) | "
               f"дневной бюджет: до {total_quota} запросов")
 
-    n_new = save_playlist_channels(conn, args.playlist, KINO_GROUP)
+
+    print("====================== I'm here!!!! ====================")
+
     total_in_db = conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0]
     ratings_total = conn.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
-    print(f"-- БД: {args.db} | каналов из «{KINO_GROUP}» в списке: {total_in_db} "
-          f"(записано из плейлиста: {n_new}) | записей рейтингов: {ratings_total}")
 
+    if args.playlist:
+        n_new = save_playlist_channels(conn, args.playlist, KINO_GROUP)
+        
+        print(f"-- БД: {args.db} | каналов из «{KINO_GROUP}» в списке: {total_in_db} "
+            f"(записано из плейлиста: {n_new}) | записей рейтингов: {ratings_total}")
+    
+    print(f"-- БД: {args.db} | каналов из «{KINO_GROUP}» в списке: {total_in_db} "
+        f" записей рейтингов: {ratings_total}")
     # --- проход 1: названия -> epg_id ---------------------------------------
     with open_epg_text(args.input) as f1:
         name2ids = build_name_to_ids(f1)

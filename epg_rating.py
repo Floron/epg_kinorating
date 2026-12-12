@@ -82,10 +82,7 @@ KINO_GROUP = "Кино"        # группа каналов в playlist.m3u8
 
 # Встроенные ключи (base64) — обфускация, а не шифрование.
 # [0] — личный ключ; 
-_BUILTIN_KEYS_B64 = [
-    "YjI3ODkw" + "ZDQtMjhjZS00ZTIwLThiNjUt" + "YzU0MjczM2YzNTBj",   # b27890d4-...
-    "YzIwNTk1YTEt" + "M2Q4Yy00Y2JkLTkyZWItZmQ3YjBmYTc1YzY3",      # c20595a1-... (kp_source.js)
-]
+_BUILTIN_KEYS_B64 = []
 
 
 # ---------------------------------------------------------------------------

@@ -1,16 +1,17 @@
-# Пример GitHub Actions workflow для ежедневной обработки EPG.
-# Расписание cron указано в UTC: 01:30 UTC = 04:30 по Москве.
 name: EPG Kinoratings
 
 on:
   schedule:
     - cron: "30 1 * * *"
-  # ручной запуск из вкладки Actions -> Run workflow
   workflow_dispatch: {}
 
 jobs:
   epg-ratings:
     runs-on: ubuntu-latest
+    # 1. Обязательно добавляем права на запись в репозиторий
+    permissions:
+      contents: write
+
     steps:
       - uses: actions/checkout@v4
 
@@ -18,26 +19,27 @@ jobs:
         with:
           python-version: "3.15"
 
-      # Накопленная БД с рейтингами между запусками (автоматически сохраняется в конце job)
+      # Кэш можно оставить как резервный или убрать, если ratings.db теперь живёт в репозитории
       - name: Cache ratings.db
         uses: actions/cache@v4
         with:
           path: ./ratings.db
           key: epg-ratings-db-${{ runner.os }}
 
-      # Качаем свежий EPG с epg.one и обрабатываем его.
-      # Ключ(и) API — в Secrets репозитория:
-      #   KINOPOISK_API_KEYS = "ключ1, ключ2, ..." (несколько аккаунтов через запятую)
-      # Дневной бюджет = число_ключей × 500 запросов. Для экономии лимита можно
-      # добавить --kp-only (тогда KP-рейтинги без IMDB и вдвое меньше запросов).
       - name: Process EPG
         env:
           KINOPOISK_API_KEYS: ${{ secrets.KINOPOISK_API_KEYS }}
         run: python epg_rating.py --refresh --output epg_rated.xml.gz
 
-      # Готовый архив доступен в Artifacts (или замените на публикацию/коммит)
-      - name: Upload result
-        uses: actions/upload-artifact@v4
-        with:
-          name: epg-rated
-          path: ./epg_rated.xml.gz
+      # 2. Коммит и пуш обновлённых файлов в репозиторий
+      - name: Commit and push results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@https://github.com"
+          git add epg_rated.xml.gz ratings.db
+          if ! git diff --cached --quiet; then
+            git commit -m "Update EPG and ratings DB"
+            git push
+          else
+            echo "Нет изменений для коммита"
+          fi

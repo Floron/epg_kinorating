@@ -783,9 +783,6 @@ def main(argv=None):
         print(f"-- API-ключей: {len(keys)} (источник: {key_src}) | "
               f"дневной бюджет: до {total_quota} запросов")
 
-
-    print("====================== I'm here!!!! ====================")
-
     total_in_db = conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0]
     ratings_total = conn.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
 

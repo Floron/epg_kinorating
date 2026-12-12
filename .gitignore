@@ -8,7 +8,7 @@ __pycache__/
 config.json
 
 # выходной архив (результат обработки)
-epg_rated.xml.gz
+#epg_rated.xml.gz
 epg.xml.gz
 /epg.xml
 /epg_rated.xml

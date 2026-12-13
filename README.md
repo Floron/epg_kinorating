@@ -1,3 +1,7 @@
+## EPG GitHab Pages link:
+https://floron.github.io/epg_kinorating/epg_rated.xml.gz
+
+
 # EPG + рейтинги Кинопоиск / IMDb
 
 Скрипт [epg_rating.py](epg_rating.py) берёт EPG (XMLTV, `epg.xml.gz` с [epg.one](http://epg.one/epg.xml.gz)),

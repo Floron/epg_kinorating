@@ -19,7 +19,6 @@ jobs:
         with:
           python-version: "3.15"
 
-      # Кэш можно оставить как резервный или убрать, если ratings.db теперь живёт в репозитории
       - name: Cache ratings.db
         uses: actions/cache@v4
         with:
@@ -29,7 +28,7 @@ jobs:
       - name: Process EPG
         env:
           KINOPOISK_API_KEYS: ${{ secrets.KINOPOISK_API_KEYS }}
-        run: python epg_rating.py --refresh --output epg_rated.xml.gz
+        run: python epg_rating.py --refresh --kp-only --output epg_rated.xml.gz
 
       # 2. Коммит и пуш обновлённых файлов в репозиторий
       - name: Commit and push results

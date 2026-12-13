@@ -157,8 +157,6 @@ def load_api_keys(args, verbose=False):
         raw, source = args.api_keys, "--api-keys"
     elif os.environ.get("KINOPOISK_API_KEYS"):
         raw, source = os.environ["KINOPOISK_API_KEYS"], "env KINOPOISK_API_KEYS"
-    elif os.environ.get("KINOPOISK_API_KEY"):
-        raw, source = os.environ["KINOPOISK_API_KEY"], "env KINOPOISK_API_KEY"
 
     keys = []
     if raw:

@@ -27,6 +27,7 @@ jobs:
 
       - name: Process EPG
         env:
+          PUBLIC_API_KEY: ${{ secrets.PUBLIC_API_KEY }}
           KINOPOISK_API_KEYS: ${{ secrets.KINOPOISK_API_KEYS }}
         run: python epg_rating.py --refresh --kp-only --output epg_rated.xml.gz
 

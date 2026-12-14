@@ -5,49 +5,41 @@ epg_rating.py — добавляет рейтинги Кинопоиска / IMD
 
 Как работает:
   1. Распаковывает epg.xml.gz (если входной файл уже .xml — обрабатывает его напрямую).
-  2. Читает playlist.m3u8 и сохраняет в локальную БД (SQLite) номера каналов из группы «Кино».
-     Номер канала — число из URL потока: http://host/.../<НОМЕР>/index.m3u8
+  2. Список каналов группы «Кино» берётся из локальной БД (SQLite). Пересчитывается из
+     playlist.m3u8 ТОЛЬКО при запуске с --playlist (иначе список в БД не трогается).
   3. По названиям каналов находит их id в EPG (<channel> / display-name).
-  4. Для каждого <programme> этих каналов ищет рейтинг по названию фильма сначала в локальной БД.
-     Если в БД нет — запрашивает неофициальный API Кинопоиска (kinopoiskapiunofficial.tech):
-
-       а) поиск:   GET /api/v2.1/films/search-by-keyword?keyword=<название>&page=1
-          (fuzzy-совпадение: понимает украинскую «і» и т.п.; год из названия используется
-           для выбора нужного фильма из нескольких результатов);
-       б) детали:  GET /api/v2.2/films/<id>   — только за IMDb-рейтингом
-          (в результатах поиска IMDb нет; пропустите --kp-only, чтобы экономить лимит вдвое).
-
-     Результат сохраняется обратно в БД — повторные показы не тратят лимит API.
-  5. Найденный рейтинг добавляется к <title>:   «Фильм (2019) KP: 7.8 / IMDB: 8.4»
+  4. Для каждого <programme> этих каналов ищет рейтинг:
+       а) в локальной БД: ключ = (нормализованное название БЕЗ года, год из названия);
+          если точной записи нет — переиспользуется запись того же фильма, найденная
+          по году на Кинопоиске или единственная запись по названию (без запроса к API);
+       б) если в БД нет — неофициальный API Кинопоиска (kinopoiskapiunofficial.tech):
+          поиск:   GET /api/v2.1/films/search-by-keyword?keyword=<название>&page=1
+          детали:  GET /api/v2.2/films/<id>   — только за IMDb-рейтингом (--kp-only пропускает)
+     Результат сохраняется в БД — повторные показы не тратят лимит API.
+  5. Найденный рейтинг добавляется к <title>: «Фильм (2019). KP: 7.8 / IMDB: 8.4»
   6. Готовый EPG упаковывается обратно в .gz архив.
 
-Лимиты API и несколько ключей:
-  * до 5 запросов/сек на поиск (в скрипте ~4 зап/сек) — пауза между всеми запросами;
-  * дневной лимит на каждый ключ (по умолчанию 500): счётчики хранятся в БД по каждому ключу и
-    переживают перезапуски. Задайте несколько ключей — они используются по кругу, суммарный
-    дневной бюджет = N × дневной_лимит:
-        --api-keys "КЛЮЧ1,КЛЮЧ2"  |  env KINOPOISK_API_KEYS="КЛЮЧ1, КЛЮЧ2"
-  * при исчерпании лимита ключа скрипт переходит к следующему; все исчерпаны — оставшиеся
-    названия добираются на следующем запуске.
-
-API-ключ(и) не хранятся открытым текстом, по приоритету:
-  1) --api-keys / --api-key             (явные параметры)
-  2) env KINOPOISK_API_KEYS (через запятую/пробел) или KINOPOISK_API_KEY   <-- для GitHub Actions
-  3) config.json рядом со скриптом: {"kinopoisk_api_keys": ["...", "..."]} или "kinopoisk_api_key"
-  4) встроенные значения в base64 (обфускация, не шифрование — замените на свои!)
+Ключи API (base64-«встроенных» ключей больше нет):
+  * сначала используется ПУБЛИЧНЫЙ ключ: --public-api-key | env PUBLIC_API_KEY | config.json
+    (дневной лимит у него не гарантирован: --public-daily-limit, по умолчанию 0 = без лимита);
+  * после отказов публичного ключа (401/403/402 или PUBLIC_FAIL_THRESHOLD сбоев подряд)
+    скрипт переключается на личные ключи:
+    --api-keys "К1,К2" | env KINOPOISK_API_KEYS / KINOPOISK_API_KEY | config.json
+  * личные ключи используются по кругу, дневной лимит на каждый (--daily-limit, 500).
 
 Примеры:
-  python epg_rating.py                 # ./epg.xml.gz -> epg_rated.xml.gz
-  python epg_rating.py --inplace       # перезаписать исходный архив
-  python epg_rating.py --kp-only       # только KP-рейтинги (вдвое меньше запросов к API)
-  python epg_rating.py --all-dates     # все даты EPG, а не только с сегодняшней
-  python epg_rating.py --dry-run       # статистика без записи и без API
+  python epg_rating.py --playlist            # заполнить/обновить каналы из playlist.m3u8 и обработать
+  python epg_rating.py                       # обычный прогон: каналы и кэш из БД
+  python epg_rating.py --inplace             # перезаписать исходный архив
+  python epg_rating.py --kp-only             # только KP-рейтинги (вдвое меньше запросов)
+  python epg_rating.py --all-dates           # все даты EPG, а не только с сегодняшней
+  python epg_rating.py --dry-run             # статистика без записи и без API
 """
 
 import argparse
-import base64
 import collections
 import gzip
+import hashlib
 import html
 import io
 import json
@@ -65,32 +57,54 @@ from datetime import date, datetime
 # ---------------------------------------------------------------------------
 # Константы / настройки по умолчанию
 # ---------------------------------------------------------------------------
-
 API_BASE = "https://kinopoiskapiunofficial.tech/"
 SEARCH_URL = "/api/v2.1/films/search-by-keyword"   # keyword=...&page=N  (лимит ~5 зап/сек)
 DETAILS_URL = "/api/v2.2/films/%d"                 # полные данные фильма, в т.ч. ratingImdb
 
-DAILY_LIMIT = 500          # запросов в день НА КАЖДЫЙ КЛЮЧ (лимит бесплатного аккаунта)
-REQUEST_INTERVAL = 0.25    # пауза между любыми HTTP-запросами (~4 зап/сек, запас до 5/сек)
-NOT_FOUND_TTL_DAYS = 30    # как долго «кэшируем» отрицательный результат поиска
+DAILY_LIMIT = 500           # запросов в день НА КАЖДЫЙ личный ключ
+PUBLIC_DAILY_LIMIT = 0      # дневной лимит публичного ключа; 0 = не ограничиваем
+PUBLIC_FAIL_THRESHOLD = 3   # столько сбоев подряд -> отказ от публичного ключа до конца запуска
+REQUEST_INTERVAL = 0.25     # пауза между любыми HTTP-запросами (~4 зап/сек, запас до 5/сек)
+NOT_FOUND_TTL_DAYS = 30     # как долго кэшируем отрицательный результат поиска
+YEAR_REUSE_TOLERANCE = 1    # насколько может отличаться год Кинопоиска, чтобы переиспользовать запись
+YEAR_SEARCH_TOLERANCE = 10  # максимальная разница лет при выборе фильма из результатов поиска
 
 DEFAULT_INPUT = "epg.xml.gz"
 DEFAULT_PLAYLIST = "playlist.m3u8"
 DEFAULT_DB = "ratings.db"
 DEFAULT_FETCH_URL = "http://epg.one/epg.xml.gz"
-KINO_GROUP = "Кино"        # группа каналов в playlist.m3u8
-
-# Встроенные ключи (base64) — обфускация, а не шифрование.
-# [0] — личный ключ; 
-_BUILTIN_KEYS_B64 = []
-
+KINO_GROUP = "Кино"         # группа каналов в playlist.m3u8
 
 # ---------------------------------------------------------------------------
-# Нормализация названий
+# Нормализация названий: название отдельно, год отдельно
 # ---------------------------------------------------------------------------
+_YEAR_TOKEN = r"(?:19\d{2}|20\d{2}|2100)"
+_BRACKET_RE = re.compile(r"[\(\[]([^()\[\]]*)[\)\]]")
+_YEAR_IN_TEXT_RE = re.compile(r"\b" + _YEAR_TOKEN + r"\b")
+_TRAIL_YEAR_SEP_RE = re.compile(r"[,;:–—\-]\s*(" + _YEAR_TOKEN + r")\s*(?:г\.?|год)?\s*$")
+_TRAIL_YEAR_G_RE = re.compile(r"\b(" + _YEAR_TOKEN + r")\s*(?:г\.|год)\s*$")
+_TRAIL_YEAR_BARE_RE = re.compile(r"\s(" + _YEAR_TOKEN + r")\s*$")
+_AGE_RE = re.compile(r"\b\d{1,2}\s*\+")
+_PREFIX_RE = re.compile(
+    r"^\s*(?:х\s*[/.\-]?\s*ф|т\s*[/.\-]?\s*[фс]|м\s*[/.\-]?\s*с|д\s*[/.\-]?\s*ф"
+    r"|художественный\s+фильм|документальный\s+фильм|анимационный\s+фильм"
+    r"|мультипликационный\s+фильм)\b[\s.:,\-]*")
+# уже добавленный суффикс с рейтингами (чтобы не задваивать при повторной обработке)
+_RATING_SUFFIX_RE = re.compile(
+    r"\s+(?:KP\s*:\s*[\d.,]+\s*(?:/\s*IMDB\s*:\s*[\d.,]+)?|IMDB\s*:\s*[\d.,]+)\s*$",
+    re.IGNORECASE)
 
-_YEAR_PAREN_RE = re.compile(r"\s*[\(\[]\s*(\d{4})\s*[\)\]]")
-_PARENS_RE = re.compile(r"[\(\[][^\(\)\[\]]*[\)\]]")
+# «шум» в скобках: такие группы выбрасываются целиком, значимые («часть 1», «2 сезон») — остаются
+_NOISE_WORDS = {
+    "х", "ф", "т", "с", "м", "д", "hd", "fullhd", "full", "4k", "3d", "imax", "uhd",
+    "повтор", "повторный", "показ", "премьера", "новинка", "субтитры", "русские", "суб",
+    "дублированный", "дубляж", "многоголосый", "закадровый", "оригинал", "ozv",
+    "сша", "ссср", "россия", "украина", "франция", "германия", "великобритания", "италия",
+    "испания", "япония", "канада", "индия", "корея", "южная", "китай", "австралия",
+    "польша", "чехия", "швеция", "норвегия", "дания", "финляндия", "бельгия",
+    "нидерланды", "мексика", "бразилия", "аргентина", "турция", "иран", "казахстан",
+    "беларусь", "грузия", "азербайджан", "г", "год",
+}
 
 
 def _fold_cyr(t: str) -> str:
@@ -101,28 +115,73 @@ def _fold_cyr(t: str) -> str:
             .replace("і", "и").replace("І", "И").replace("ї", "и"))
 
 
-def norm_key(title: str) -> str:
-    """Ключ для локальной БД: регистр, пунктуация и варианты написания не важны."""
-    t = _fold_cyr(html.unescape(title))
-    t = re.sub(r"[^0-9a-zа-яіїє\s]", " ", t)
+def _clean(t: str) -> str:
+    """Пунктуация -> пробелы, схлопывание пробелов (буквы/цифры любых алфавитов сохраняем)."""
+    t = re.sub(r"[\W_]+", " ", t, flags=re.UNICODE)
     return re.sub(r"\s+", " ", t).strip()
 
 
-def make_query(title: str):
-    """Формирует строку запроса к API и год (если он указан в названии).
+def parse_title(title: str):
+    """Разбирает название из EPG -> (нормализованное название БЕЗ года, год | None).
 
-      «Голдфінгер (1964)» -> («голдфингер», 1964)
-      «Титаник (повтор)»  -> («титаник», None)   -- скобки без года отбрасываются
+    «Зеленая миля (1999).»                 -> («зеленая миля», 1999)
+    «Зеленая миля»                         -> («зеленая миля», None)
+    «Х/ф Титаник (повтор)»                 -> («титаник», None)
+    «Гарри Поттер и Дары Смерти (часть 1)» -> («гарри поттер и дары смерти часть 1», None)
+    «Бегущий по лезвию 2049»               -> («бегущий по лезвию 2049», None)  — год в будущем
     """
-    t = _fold_cyr(html.unescape(title)).strip()
+    t = _fold_cyr(html.unescape(title or ""))
+    t = _RATING_SUFFIX_RE.sub("", t).strip()
     year = None
-    m = _YEAR_PAREN_RE.search(t)
-    if m:
+
+    def _brackets(m):
+        nonlocal year
+        inner = m.group(1)
+        ym = _YEAR_IN_TEXT_RE.search(inner)
+        if ym:
+            if year is None:
+                year = int(ym.group(0))
+            inner = inner[:ym.start()] + " " + inner[ym.end():]
+        words = _clean(inner).split()
+        if not words or all(w in _NOISE_WORDS or w.isdigit() for w in words):
+            return " "                      # «(1999)», «(12+)», «(США, 1999)», «(повтор)»
+        return " " + " ".join(words) + " "   # значимое содержимое скобок сохраняем
+
+    t = _BRACKET_RE.sub(_brackets, t)
+    t = _AGE_RE.sub(" ", t)
+    t = _PREFIX_RE.sub(" ", t)
+
+    # год вне скобок: «Фильм, 1999», «Фильм 1999 г.», «Фильм 1999»
+    for rx in (_TRAIL_YEAR_SEP_RE, _TRAIL_YEAR_G_RE, _TRAIL_YEAR_BARE_RE):
+        m = rx.search(t)
+        if not m:
+            continue
         y = int(m.group(1))
-        if 1900 <= y <= 2100:
+        rest = _clean(t[:m.start()])
+        # голый год без разделителя берём осторожно: не «...2049» и не однословное название
+        if rx is _TRAIL_YEAR_BARE_RE and (y > date.today().year + 1 or len(rest.split()) < 2):
+            continue
+        if year is None:
             year = y
-    t = _PARENS_RE.sub(" ", t)                      # убираем все скобочные группы
-    return re.sub(r"\s+", " ", t).strip(), year
+        t = t[:m.start()]
+        break
+
+    return _clean(t), year
+
+
+def title_key(title: str):
+    """Ключ записи в БД: (norm_key без года, year; 0 = год не указан)."""
+    key, year = parse_title(title)
+    return key, (year or 0)
+
+
+def norm_key(title: str) -> str:
+    return parse_title(title)[0]
+
+
+def make_query(title: str):
+    """Строка запроса к API и год (если он указан в названии)."""
+    return parse_title(title)
 
 
 def fmt_rating(v):
@@ -134,9 +193,8 @@ def fmt_rating(v):
 
 
 # ---------------------------------------------------------------------------
-# API Кинопоиска (kinopoiskapiunofficial.tech): пул ключей + лимиты
+# API Кинопоиска: публичный ключ + пул личных ключей, лимиты, прокси
 # ---------------------------------------------------------------------------
-
 class QuotaExhausted(Exception):
     pass
 
@@ -146,166 +204,251 @@ class ApiRequestFailed(Exception):
 
 
 def _key_id(key: str) -> str:
-    return key[:8] if len(key) >= 8 else base64.b32encode(key.encode()).decode()[:8].lower()
+    """Короткий идентификатор ключа для БД (без хранения ключа целиком)."""
+    if len(key) >= 8:
+        return key[:8]
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
 
 
-def load_api_keys(args, verbose=False):
-    """Возвращает (keys:list[str], source:str). Порядок приоритетов см. в docstring."""
-    raw = None
-    source = ""
+def _read_config():
+    """config.json из cwd или рядом со скриптом; имена полей и значения нормализуются."""
+    for d in (os.getcwd(), os.path.dirname(os.path.abspath(__file__))):
+        path = os.path.join(d, "config.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return {str(k).strip().lower(): v for k, v in data.items()}
+    return {}
+
+
+def _as_key_list(v):
+    if isinstance(v, str):
+        return [k.strip() for k in re.split(r"[,;\s]+", v) if k.strip()]
+    if isinstance(v, list):
+        return [str(x).strip() for x in v if str(x).strip()]
+    return []
+
+
+def load_api_keys(args):
+    """-> (personal_keys, public_key, source_personal, source_public).
+
+    Личные:  --api-keys -> env KINOPOISK_API_KEYS / KINOPOISK_API_KEY -> config.json
+    Публичный: --public-api-key -> env PUBLIC_API_KEY -> config.json (public_api_key)
+    """
+    cfg = _read_config()
+
+    raw, source = None, ""
     if args.api_keys:
         raw, source = args.api_keys, "--api-keys"
     elif os.environ.get("KINOPOISK_API_KEYS"):
         raw, source = os.environ["KINOPOISK_API_KEYS"], "env KINOPOISK_API_KEYS"
-
-    keys = []
-    if raw:
-        keys = [k.strip() for k in re.split(r"[,;\s]+", raw) if k.strip()]
-
+    elif os.environ.get("KINOPOISK_API_KEY"):
+        raw, source = os.environ["KINOPOISK_API_KEY"], "env KINOPOISK_API_KEY"
+    keys = _as_key_list(raw) if raw else []
     if not keys:
-        for d in (os.getcwd(), os.path.dirname(os.path.abspath(__file__))):
-            cfg = os.path.join(d, "config.json")
-            try:
-                with open(cfg, encoding="utf-8") as f:
-                    data = json.load(f)
-                v = data.get("kinopoisk_api_keys") or data.get("kinopoisk_api_key")
-                if isinstance(v, str):
-                    keys = [v.strip()]
-                    source = "config.json"
-                elif isinstance(v, list):
-                    keys = [str(x).strip() for x in v]
-                    source = "config.json"
-            except (OSError, ValueError):
-                pass
+        keys = _as_key_list(cfg.get("kinopoisk_api_keys") or cfg.get("kinopoisk_api_key"))
+        if keys:
+            source = "config.json"
 
-    if not keys:
-        try:
-            keys = [base64.b64decode(b.encode()).decode() for b in _BUILTIN_KEYS_B64]
-            source = "встроенные (base64)"
-            if verbose:
-                print("   ! ключ(и) из встроенных base64-значений (замените на свои)")
-        except Exception:
-            pass
+    pub, pub_source = "", ""
+    if args.no_public_key:
+        pub_source = "отключён (--no-public-key)"
+    elif args.public_api_key:
+        pub, pub_source = args.public_api_key.strip(), "--public-api-key"
+    elif os.environ.get("PUBLIC_API_KEY"):
+        pub, pub_source = os.environ["PUBLIC_API_KEY"].strip(), "env PUBLIC_API_KEY"
+    else:
+        v = cfg.get("public_api_key")
+        if isinstance(v, str) and v.strip():
+            pub, pub_source = v.strip(), "config.json"
 
+    # дедупликация + публичный ключ не должен дублироваться в личных
     seen, uniq = set(), []
     for k in keys:
-        if k not in seen:
+        if k not in seen and k != pub:
             seen.add(k)
             uniq.append(k)
-    return uniq, source
+    return uniq, pub, source, pub_source
 
 
 class ApiPool:
-    """Пул API-ключей с учётом дневных лимитов, частоты и (опционально) прокси."""
+    """Пул ключей: сначала публичный, затем личные по кругу. Учёт лимитов в БД."""
 
-    def __init__(self, conn, keys, daily_limit=500, proxy=None, verbose=False):
+    def __init__(self, conn, keys, public_key=None, daily_limit=DAILY_LIMIT,
+                 public_daily_limit=PUBLIC_DAILY_LIMIT, proxy=None, verbose=False):
         self.conn = conn
-        self.keys = keys
+        self.personal = list(keys)
+        self.public_key = public_key or None
+        self.keys = ([self.public_key] if self.public_key else []) + self.personal
         self.daily_limit = daily_limit
+        self.public_daily_limit = public_daily_limit
         self.proxy = proxy.rstrip("/") + "/" if proxy else None
         self.verbose = verbose
         self.today = date.today().isoformat()
 
-        # ключ -> использовано сегодня (из БД)
         self.used = {}
-        for k in keys:
-            row = conn.execute(
-                "SELECT count FROM api_usage WHERE day=? AND key_id=?",
-                (self.today, _key_id(k))).fetchone()
-            self.used[k] = row[0] if row else 0
-
-        self.bad = set()          # ключи с 401/403 в этом запуске
-        self.rr_index = 0         # round-robin
-        self.direct_fails = 0     # для автоматического переключения на прокси
+        self.bad = set()            # ключи, отключённые в этом запуске (401/403/402/сбои)
+        self.public_off = False
+        self.public_fails = 0
+        self.public_requests = 0
+        self.rr_index = 0
+        self.direct_fails = 0       # для автоматического переключения на прокси
         self.http_requests = 0
 
+        for row in conn.execute("SELECT key_id,count,disabled FROM api_usage WHERE day=?",
+                                (self.today,)):
+            for k in self.keys:
+                if _key_id(k) == row["key_id"]:
+                    self.used[k] = row["count"]
+                    if row["disabled"]:
+                        self.bad.add(k)
+                        if k == self.public_key:
+                            self.public_off = True
+
     # -- лимиты / выбор ключа -------------------------------------------------
+    def is_public(self, key):
+        return self.public_key is not None and key == self.public_key
+
+    def limit_for(self, key):
+        return self.public_daily_limit if self.is_public(key) else self.daily_limit
+
+    def _kind(self, key):
+        return "public" if self.is_public(key) else "personal"
+
+    def _has_quota(self, key):
+        lim = self.limit_for(key)
+        return lim <= 0 or self.used.get(key, 0) < lim
+
+    def _persist_count(self, key):
+        self.conn.execute(
+            "INSERT INTO api_usage(day,key_id,kind,count) VALUES(?,?,?,?) "
+            "ON CONFLICT(day,key_id) DO UPDATE SET count=MAX(count,excluded.count)",
+            (self.today, _key_id(key), self._kind(key), self.used.get(key, 0)))
+        self.conn.commit()
+
     def _bump(self, key):
         self.used[key] = self.used.get(key, 0) + 1
         self.conn.execute(
-            "INSERT INTO api_usage(day,key_id,count) VALUES(?,?,1) "
+            "INSERT INTO api_usage(day,key_id,kind,count) VALUES(?,?,?,1) "
             "ON CONFLICT(day,key_id) DO UPDATE SET count=count+1",
-            (self.today, _key_id(key)))
+            (self.today, _key_id(key), self._kind(key)))
         self.conn.commit()
 
+    def _disable(self, key, reason):
+        self.bad.add(key)
+        self.conn.execute(
+            "INSERT INTO api_usage(day,key_id,kind,count,disabled) VALUES(?,?,?,?,1) "
+            "ON CONFLICT(day,key_id) DO UPDATE SET disabled=1",
+            (self.today, _key_id(key), self._kind(key), self.used.get(key, 0)))
+        self.conn.commit()
+        if self.is_public(key):
+            self._public_off(reason)
+
+    def _public_off(self, reason):
+        if not self.public_off:
+            self.public_off = True
+            print(f"   ! публичный ключ больше не используется ({reason}) — "
+                  f"перехожу на личные ключи ({len(self.personal)} шт.)", flush=True)
+
+    def _public_fail(self):
+        self.public_fails += 1
+        if self.public_fails >= PUBLIC_FAIL_THRESHOLD:
+            self._public_off(f"{self.public_fails} сбоев подряд")
+
+    def _exhaust(self, key):
+        lim = self.limit_for(key)
+        if lim > 0:
+            self.used[key] = max(self.used.get(key, 0), lim)
+            self._persist_count(key)
+        else:
+            self._disable(key, "http402")   # у «безлимитного» публичного ключа лимит всё же кончился
+
     def next_key(self):
-        """Следующий ключ с остатком лимита; None — все исчерпаны/недействительны."""
-        for i in range(len(self.keys)):
-            k = self.keys[(self.rr_index + i) % len(self.keys)]
-            if k not in self.bad and self.used.get(k, 0) < self.daily_limit:
-                self.rr_index = (self.rr_index + i + 1) % len(self.keys)
+        """Публичный ключ (пока жив), затем личные по кругу; None — все недоступны."""
+        if self.public_key and not self.public_off and self.public_key not in self.bad \
+                and self._has_quota(self.public_key):
+            return self.public_key
+        n = len(self.personal)
+        for i in range(n):
+            k = self.personal[(self.rr_index + i) % n]
+            if k not in self.bad and self._has_quota(k):
+                self.rr_index = (self.rr_index + i + 1) % n
                 return k
         return None
 
     # -- HTTP -----------------------------------------------------------------
     def http_get(self, path):
-        """GET по API с выбором ключа и повторными попытками.
-
-        Возвращает dict JSON или None. Повторные попытки — только для 429/5xx/сетевых
-        сбоев (каждая попытка тратит лимит). Смена ключа — при исчерпании лимита (402)
-        или недействительном ключе (401/403).
-        Бросает QuotaExhausted, если все ключи без остатка лимита.
+        """GET по API. Повторы — только для 429/5xx/сетевых сбоев (каждая попытка тратит лимит).
+        Смена ключа — при 401/403 (недействителен) и 402 (лимит). QuotaExhausted — все недоступны.
         """
         last_status = "nokey"
-        for _ in range(len(self.keys) + 1):          # не больше, чем число ключей попыток
+        for _ in range(len(self.keys) + 1):
             key = self.next_key()
             if key is None:
                 break
             base = self.proxy if (self.proxy and self.direct_fails >= 3) else API_BASE
             url = base + path.lstrip("/")
-            rotate = False                          # сменить ли ключ после попыток
+            rotate = False
             for attempt in (1, 2):
                 time.sleep(REQUEST_INTERVAL)        # <= ~5 зап/сек
                 self._bump(key)
                 self.http_requests += 1
+                if self.is_public(key):
+                    self.public_requests += 1
                 req = urllib.request.Request(url, headers={
                     "x-api-key": key, "Content-Type": "application/json",
-                    "User-Agent": "epg-kinorating/2.0"})
+                    "User-Agent": "epg-kinorating/3.0"})
                 try:
                     with urllib.request.urlopen(req, timeout=20) as r:
-                        if base == API_BASE:
-                            self.direct_fails = 0
-                        return json.load(r)
+                        data = json.load(r)
+                    if base == API_BASE:
+                        self.direct_fails = 0
+                    if self.is_public(key):
+                        self.public_fails = 0
+                    return data
                 except urllib.error.HTTPError as e:
                     last_status = f"http{e.code}"
+                    if self.is_public(key):
+                        self._public_fail()
                     if e.code in (401, 403):        # не тот ключ/забанен — следующий ключ
-                        self.bad.add(key)
+                        self._disable(key, last_status)
                         rotate = True
                         break
                     if e.code == 402:               # исчерпан лимит именно этого ключа
-                        self.used[key] = max(self.used.get(key, 0), self.daily_limit)
+                        self._exhaust(key)
                         rotate = True
                         break
                     if e.code in (429, 451, 500, 502, 503, 504) and attempt == 1:
-                        # повторная попытка с тем же ключом
                         if base == API_BASE:
                             self.direct_fails += 1
                         time.sleep(1.5 * attempt)
                         continue
-                    raise ApiRequestFailed(last_status)   # ошибка запроса, а не ключа
+                    raise ApiRequestFailed(last_status)
                 except Exception:                   # сеть/таймаут
                     if base == API_BASE:
                         self.direct_fails += 1
+                    if self.is_public(key):
+                        self._public_fail()
                     last_status = "net"
                     if attempt == 1:
                         time.sleep(1.5 * attempt)
                         continue
                     raise ApiRequestFailed(last_status) from None
-            if not rotate:                          # исчерпали попытки без смены ключа
+            if not rotate:
                 break
-        raise QuotaExhausted(f"все ключи без остатка дневного лимита ({last_status})")
+        raise QuotaExhausted(f"все ключи недоступны/без остатка дневного лимита ({last_status})")
 
     # -- доменные операции ----------------------------------------------------
     def search(self, title):
-        """Поиск фильма по названию. Возвращает (kp_rating|None, film_id|None, nameRu, year).
-
-        Если ни один запрос не дал «чистого» ответа (ошибки сети) — бросает
-        ApiRequestFailed: вызывающий тогда не кэширует результат.
-        """
-        query, _year = make_query(title)
-        first_word = query.split(" ", 1)[0] if query else ""
+        """Поиск фильма. -> (kp_rating|None, kinopoisk_id|None, nameRu, year)."""
+        query, year = make_query(title)
+        if not query:
+            return None, None, "", None
+        first_word = query.split(" ", 1)[0]
         candidates = [query] + ([first_word] if len(first_word) >= 4 and first_word != query else [])
-
         seen_clean = False
         last_err = None
         for q in candidates:
@@ -316,16 +459,15 @@ class ApiPool:
                 continue
             seen_clean = True
             films = (data or {}).get("films") or []
-            if films:
-                it = pick_result(films, _year)
+            it = pick_result(films, year)
+            if it:
                 try:
-                    kp = float(it.get("rating")) if it.get("rating") not in (None, "") else None
-                except ValueError:
+                    kp = float(it["rating"]) if it.get("rating") not in (None, "") else None
+                except (TypeError, ValueError):
                     kp = None
                 name = it.get("nameRu") or it.get("nameOriginal") or ""
-                y = it.get("year")
                 try:
-                    y = int(y) if y is not None else None
+                    y = int(it["year"]) if it.get("year") is not None else None
                 except (TypeError, ValueError):
                     y = None
                 return kp, it.get("filmId"), name, y
@@ -333,30 +475,24 @@ class ApiPool:
             return None, None, "", None             # API ответил: фильмов не найдено
         raise last_err or ApiRequestFailed("search")
 
-    def details(self, film_id):
+    def details(self, kinopoisk_id):
         """Детали фильма: (kp_rating|None, imdb_rating|None)."""
-        data = self.http_get(DETAILS_URL % int(film_id))
+        data = self.http_get(DETAILS_URL % int(kinopoisk_id))
         if not isinstance(data, dict):
             return None, None
-        kp = data.get("ratingKinopoisk")
-        try:
-            kp = float(kp) if kp is not None else None
-        except (TypeError, ValueError):
-            kp = None
-        imdb = data.get("ratingImdb")
-        try:
-            imdb = float(imdb) if imdb is not None else None
-        except (TypeError, ValueError):
-            imdb = None
-        return kp, imdb
+
+        def num(v):
+            try:
+                return float(v) if v is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        return num(data.get("ratingKinopoisk")), num(data.get("ratingImdb"))
 
 
 def pick_result(items, year):
-    """Выбираем самый вероятный фильм из результатов поиска.
-
-    Список приходит отсортированным по рейтингу (убывание). Если год известен —
-    берём результат с точным совпадением года; иначе с минимальной разницей;
-    при равенстве — вариант с более высоким рейтингом (первый в списке).
+    """Выбираем самый вероятный фильм: точный год, иначе ближайший (в пределах
+    YEAR_SEARCH_TOLERANCE); при равенстве — с более высоким рейтингом (список отсортирован).
     """
     if not items:
         return None
@@ -364,75 +500,150 @@ def pick_result(items, year):
         return items[0]
 
     def dist(it):
-        y = it.get("year")
         try:
-            y = int(y)
+            y = int(it.get("year"))
         except (TypeError, ValueError):
-            y = None
-        return abs(y - year) if y is not None else 10 ** 6
+            return 10 ** 6
+        return abs(y - year)
 
     dmin = min(dist(it) for it in items)
+    if dmin > YEAR_SEARCH_TOLERANCE:
+        return None
     return next(it for it in items if dist(it) == dmin)
 
 
 # ---------------------------------------------------------------------------
 # База данных
 # ---------------------------------------------------------------------------
-
-SCHEMA = """
+CHANNELS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS channels(
-  num      TEXT PRIMARY KEY,   -- номер канала из URL playlist.m3u8
-  name     TEXT NOT NULL,      -- название канала в плейлисте
-  grp      TEXT DEFAULT 'Кино',
-  epg_id   TEXT                -- id канала в EPG (заполняется при обработке)
-);
-CREATE TABLE IF NOT EXISTS ratings(
-  norm_key    TEXT PRIMARY KEY,  -- нормализованное название фильма
-  title       TEXT,              -- оригинальное название из EPG
-  kp_rating   REAL,
-  imdb_rating REAL,
-  film_id     INTEGER,           -- kinopoiskId (для дозапроса деталей)
-  film_name   TEXT,              -- название на Кинопоиске (для проверки соответствия)
-  film_year   INTEGER,
-  found       INTEGER DEFAULT 1, -- 0 = фильм не найден (кэшируем с TTL)
-  fetched_at  TEXT               -- ISO-дата получения из API
-);
-CREATE TABLE IF NOT EXISTS api_usage(
-  day    TEXT NOT NULL,          -- YYYY-MM-DD
-  key_id TEXT NOT NULL DEFAULT '',
-  count  INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (day, key_id)
+    num    TEXT PRIMARY KEY,       -- номер канала из URL playlist.m3u8
+    name   TEXT NOT NULL,          -- название канала в плейлисте
+    grp    TEXT DEFAULT 'Кино',
+    epg_id TEXT                    -- id канала в EPG (заполняется при обработке)
 );
 """
+
+RATINGS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ratings(
+    norm_key            TEXT NOT NULL,   -- нормализованное название БЕЗ года
+    year                INTEGER NOT NULL DEFAULT 0,  -- год из названия EPG (0 = не указан)
+    title               TEXT,            -- оригинальное название из EPG
+    kp_rating           REAL,
+    imdb_rating         REAL,
+    kinopoisk_id        INTEGER,         -- filmId / kinopoiskId
+    kinopoisk_film_name TEXT,            -- название на Кинопоиске (аудит соответствия)
+    kinopoisk_film_year INTEGER,         -- год фильма на Кинопоиске
+    found               INTEGER DEFAULT 1,  -- 0 = фильм не найден (кэшируется с TTL)
+    fetched_at          TEXT,            -- ISO-дата получения из API
+    PRIMARY KEY (norm_key, year)
+);
+CREATE INDEX IF NOT EXISTS ratings_norm_key_idx ON ratings(norm_key);
+"""
+
+USAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS api_usage(
+    day      TEXT NOT NULL,           -- YYYY-MM-DD
+    key_id   TEXT NOT NULL DEFAULT '',
+    kind     TEXT DEFAULT 'personal', -- personal | public
+    count    INTEGER NOT NULL DEFAULT 0,
+    disabled INTEGER NOT NULL DEFAULT 0,  -- 401/403/402: ключ отключён на этот день
+    PRIMARY KEY (day, key_id)
+);
+"""
+
+SCHEMA = CHANNELS_SCHEMA + RATINGS_SCHEMA + USAGE_SCHEMA
+
+
+def _row_score(r):
+    """Чем «лучше» запись при выборе из нескольких кандидатов/при дедупликации."""
+    return (1 if r.get("kinopoisk_id") else 0,
+            1 if r.get("found") else 0,
+            r.get("kp_rating") or 0.0,
+            r.get("imdb_rating") or 0.0,
+            r.get("fetched_at") or "")
+
+
+def _migrate_ratings(conn):
+    """v2 -> v3: film_id/film_name/film_year -> kinopoisk_*, добавляется year,
+    norm_key пересчитывается без года, повторы склеиваются. Данные сохраняются.
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(ratings)")}
+    if not cols or ("year" in cols and "kinopoisk_id" in cols):
+        return
+    rows = [dict(r) for r in conn.execute("SELECT * FROM ratings")]
+    best = {}
+    for d in rows:
+        key, year = title_key(d.get("title") or d.get("norm_key") or "")
+        if not key:
+            continue
+        kp_id = d.get("kinopoisk_id", d.get("film_id"))
+        cand = {
+            "norm_key": key, "year": year, "title": d.get("title"),
+            "kp_rating": d.get("kp_rating"), "imdb_rating": d.get("imdb_rating"),
+            "kinopoisk_id": kp_id,
+            "kinopoisk_film_name": d.get("kinopoisk_film_name", d.get("film_name")),
+            "kinopoisk_film_year": d.get("kinopoisk_film_year", d.get("film_year")),
+            "found": 1 if kp_id else 0,
+            "fetched_at": d.get("fetched_at"),
+        }
+        prev = best.get((key, year))
+        if prev is None or _row_score(cand) > _row_score(prev):
+            best[(key, year)] = cand
+    conn.execute("ALTER TABLE ratings RENAME TO ratings_old")
+    conn.executescript(RATINGS_SCHEMA)
+    conn.executemany(
+        "INSERT INTO ratings(norm_key,year,title,kp_rating,imdb_rating,kinopoisk_id,"
+        "kinopoisk_film_name,kinopoisk_film_year,found,fetched_at) "
+        "VALUES(:norm_key,:year,:title,:kp_rating,:imdb_rating,:kinopoisk_id,"
+        ":kinopoisk_film_name,:kinopoisk_film_year,:found,:fetched_at)",
+        list(best.values()))
+    conn.execute("DROP TABLE ratings_old")
+    conn.commit()
+    print(f"-- БД: миграция кэша рейтингов: {len(rows)} -> {len(best)} записей "
+          f"(повторов убрано: {len(rows) - len(best)}); добавлено поле year, "
+          f"поля переименованы в kinopoisk_id/kinopoisk_film_name/kinopoisk_film_year")
+
+
+def _migrate_usage(conn):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(api_usage)")}
+    if not cols:
+        return
+    if "key_id" not in cols:            # совсем старая схема (PK=day) — счётчики не восстановить
+        conn.execute("DROP TABLE api_usage")
+        print("-- БД: сброшены старые счётчики лимитов (схема без key_id)")
+        return
+    if "disabled" not in cols or "kind" not in cols:
+        conn.execute("ALTER TABLE api_usage RENAME TO api_usage_old")
+        conn.executescript(USAGE_SCHEMA)
+        conn.execute("INSERT INTO api_usage(day,key_id,kind,count,disabled) "
+                     "SELECT day,key_id,'personal',count,0 FROM api_usage_old")
+        conn.execute("DROP TABLE api_usage_old")
+        conn.commit()
+        print("-- БД: таблица api_usage обновлена (добавлены kind/disabled)")
 
 
 def open_db(path):
     conn = sqlite3.connect(path)
-    # миграция из схемы v1 (нет film_id / key_id): старый кэш небольшой — сбрасываем
-    need_ratings_migrate = "film_id" not in {r[1] for r in conn.execute("PRAGMA table_info(ratings)")} if \
-        conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='ratings'").fetchone() else False
-    if need_ratings_migrate:
-        n = conn.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
-        conn.execute("DROP TABLE ratings")
-        print(f"-- БД: сброшен старый кэш рейтингов ({n} записей, новая схема поиска)")
-    usage_exists = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='api_usage'").fetchone()
-    if usage_exists:
-        usage_cols = {r[1] for r in conn.execute("PRAGMA table_info(api_usage)")}
-        if "key_id" not in usage_cols:     # старая схема (PK=day) — сбрасываем счётчики
-            conn.execute("DROP TABLE api_usage")
+    conn.row_factory = sqlite3.Row
+    _migrate_ratings(conn)
+    _migrate_usage(conn)
     conn.executescript(SCHEMA)
     return conn
 
 
 def save_playlist_channels(conn, playlist_path, group=KINO_GROUP):
-    """Разбирает m3u8 и сохраняет номера каналов указанной группы в БД."""
+    """Разбирает m3u8 и обновляет список каналов группы в БД (upsert + удаление устаревших).
+    Вызывается ТОЛЬКО при запуске с --playlist.
+    """
     entries = []
     name, grp = None, None
     with open(playlist_path, encoding="utf-8") as f:
         for line in f.read().splitlines():
             if line.startswith("#EXTINF"):
                 name = line.rsplit(",", 1)[-1].strip()
+                gm = re.search(r'group-title="([^"]*)"', line)
+                grp = gm.group(1).strip() if gm else None
             elif line.startswith("#EXTGRP:"):
                 grp = line.split(":", 1)[1].strip()
             elif line and not line.startswith("#") and name is not None:
@@ -444,50 +655,94 @@ def save_playlist_channels(conn, playlist_path, group=KINO_GROUP):
         "INSERT INTO channels(num,name,grp) VALUES(?,?,?) "
         "ON CONFLICT(num) DO UPDATE SET name=excluded.name, grp=excluded.grp",
         [(n, t, group) for n, t in entries])
+    removed = 0
+    if entries:
+        actual = {n for n, _ in entries}
+        stale = [r["num"] for r in conn.execute("SELECT num FROM channels WHERE grp=?", (group,))
+                 if r["num"] not in actual]
+        if stale:
+            conn.executemany("DELETE FROM channels WHERE num=?", [(n,) for n in stale])
+            removed = len(stale)
     conn.commit()
-    return len(entries)
+    return len(entries), removed
 
 
-def get_ratings_row(conn, key):
-    """Возвращает (kp|None, imdb|None, film_id|None, valid:bool).
-
-    found=1 — всегда валидно. found=0 («не найдено») — валиден NOT_FOUND_TTL_DAYS дней.
-    """
-    row = conn.execute(
-        "SELECT kp_rating,imdb_rating,film_id,found,fetched_at FROM ratings WHERE norm_key=?",
-        (key,)).fetchone()
-    if not row:
-        return None, None, None, False
-    kp, imdb, film_id, found, fetched = row
-    if found:
-        return kp, imdb, film_id, True
+def _row_valid(r):
+    """found=1 — валидно всегда; found=0 («не найдено») — NOT_FOUND_TTL_DAYS дней."""
+    if r.get("found"):
+        return True
     try:
-        d0 = datetime.fromisoformat(fetched).date()
-        age = (date.today() - d0).days
+        age = (date.today() - datetime.fromisoformat(r["fetched_at"]).date()).days
     except Exception:
         age = 10 ** 6
-    return kp, imdb, film_id, age < NOT_FOUND_TTL_DAYS
+    return age < NOT_FOUND_TTL_DAYS
 
 
-def save_rating(conn, key, title, kp, imdb, film_id, name, year):
+def get_rating(conn, key, year):
+    """Поиск записи в БД. -> (row_dict|None, способ).
+
+    Порядок (всё без запросов к API):
+      exact     — точное совпадение (norm_key, year);
+      kp_year   — год фильма на Кинопоиске совпал с годом из EPG;
+      kp_near   — год на Кинопоиске отличается не больше чем на YEAR_REUSE_TOLERANCE;
+      single    — единственная запись по названию (год в EPG не указан/не подтверждён);
+      title     — год в EPG не указан, а все записи по названию — один и тот же фильм;
+      miss      — нужно искать в API;
+      ambiguous — год не указан, а в кэше несколько РАЗНЫХ фильмов с этим названием.
+    """
+    rows = [dict(r) for r in conn.execute("SELECT * FROM ratings WHERE norm_key=?", (key,))]
+    valid = [r for r in rows if _row_valid(r)]
+    if not valid:
+        return None, "miss"
+
+    exact = [r for r in valid if (r["year"] or 0) == year]
+    if exact:
+        return max(exact, key=_row_score), "exact"
+
+    if year:
+        same = [r for r in valid if r.get("kinopoisk_film_year") == year]
+        if same:
+            return max(same, key=_row_score), "kp_year"
+        near = [r for r in valid
+                if r.get("kinopoisk_film_year") is not None
+                and abs(r["kinopoisk_film_year"] - year) <= YEAR_REUSE_TOLERANCE]
+        if near:
+            return max(near, key=_row_score), "kp_near"
+        if len(valid) == 1 and (valid[0]["year"] or 0) == 0 \
+                and valid[0].get("kinopoisk_film_year") is None:
+            return valid[0], "single"
+        return None, "miss"
+
+    ids = {r.get("kinopoisk_id") for r in valid if r.get("found")}
+    if len(ids) <= 1:
+        return max(valid, key=_row_score), "title"
+    return None, "ambiguous"
+
+
+def save_rating(conn, key, year, title, kp, imdb, kinopoisk_id, kp_name, kp_year):
+    """Записывает/обновляет результат. Пустые имя/год не затирают уже сохранённые."""
+    found = 1 if kinopoisk_id else 0
     conn.execute(
-        "INSERT INTO ratings(norm_key,title,kp_rating,imdb_rating,film_id,"
-        "film_name,film_year,found,fetched_at) VALUES(?,?,?,?,?,?,?,?,?) "
-        "ON CONFLICT(norm_key) DO UPDATE SET kp_rating=excluded.kp_rating,"
-        "imdb_rating=excluded.imdb_rating, film_id=excluded.film_id,"
-        "film_name=excluded.film_name, film_year=excluded.film_year,"
+        "INSERT INTO ratings(norm_key,year,title,kp_rating,imdb_rating,kinopoisk_id,"
+        "kinopoisk_film_name,kinopoisk_film_year,found,fetched_at) VALUES(?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(norm_key,year) DO UPDATE SET "
+        "title=excluded.title, kp_rating=excluded.kp_rating, imdb_rating=excluded.imdb_rating, "
+        "kinopoisk_id=COALESCE(excluded.kinopoisk_id, ratings.kinopoisk_id), "
+        "kinopoisk_film_name=COALESCE(NULLIF(excluded.kinopoisk_film_name,''),"
+        " ratings.kinopoisk_film_name), "
+        "kinopoisk_film_year=COALESCE(excluded.kinopoisk_film_year, ratings.kinopoisk_film_year), "
         "found=excluded.found, fetched_at=excluded.fetched_at",
-        (key, title, kp, imdb, film_id, name, year, int(bool(kp or imdb)), date.today().isoformat()))
+        (key, year, title, kp, imdb, kinopoisk_id, kp_name, kp_year, found,
+         date.today().isoformat()))
     conn.commit()
 
 
 # ---------------------------------------------------------------------------
 # Обработка EPG
 # ---------------------------------------------------------------------------
-
 CHAN_START_RE = re.compile(r'<channel id="([^"]+)"\s*>')
 DISP_NAME_RE = re.compile(r"<display-name(?:\s[^>]*)?>(.*?)</display-name>")
-PROG_START_RE = re.compile(r'^<programme\s[^>]*?channel="([^"]+)"')
+PROG_START_RE = re.compile(r'^\s*<programme\s[^>]*?channel="([^"]+)"')
 TITLE_LINE_RE = re.compile(r"^(\s*<title(?:\s[^>]*)?>)(.*?)(</title>)([^\r\n]*)([\r\n]*)$")
 
 
@@ -498,10 +753,7 @@ def open_epg_text(path):
 
 
 def build_name_to_ids(f):
-    """Читает секцию <channel> (пока не встретится первый <programme>).
-
-    Возвращает dict: название канала -> set(epg_id).
-    """
+    """Читает секцию <channel> (до первого <programme>): название канала -> set(epg_id)."""
     name2ids = collections.defaultdict(set)
     cur = None
     for line in f:
@@ -526,72 +778,88 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
     from_date = None if args.all_dates else date.today()
     verbose = args.verbose
     kp_only = args.kp_only
-
-    mem_cache = {}          # norm_key -> (kp, imdb)  — на время этого прогона
-    seen_keys = set()       # все уникальные названия за проход
-    api_exhausted = False   # исчерпан суммарный дневной лимит
+    mem_cache = {}          # (norm_key, year) -> (kp, imdb) — на время этого прогона
+    seen_keys = set()
+    api_exhausted = False
     exhausted_reason = ""
+    start_day = None
+
+    def in_window():
+        return from_date is None or start_day is None or start_day >= from_date
+
+    def may_query():
+        return (pool is not None and not api_exhausted and in_window()
+                and (args.max_api_calls is None or stats["api_calls"] < args.max_api_calls))
 
     def handle_title(title_text):
-        """Возвращает суффикс для <title> ('' если ничего не добавлять)."""
+        """Возвращает суффикс для <title> ('' если нечего добавлять)."""
         nonlocal api_exhausted, exhausted_reason
-        key = norm_key(title_text)
+        key, year = title_key(title_text)
         if not key:
             stats["no_rating"] += 1
             return ""
         stats["titles"] += 1
-        seen_keys.add(key)
+        mk = (key, year)
+        seen_keys.add(mk)
 
-        if key in mem_cache:                      # уже разбирались с этим названием
-            kp, imdb = mem_cache[key]
+        if mk in mem_cache:
+            kp, imdb = mem_cache[mk]
         else:
-            kp, imdb, film_id, valid = get_ratings_row(conn, key)
-            if valid and not (kp_only is False and kp and not imdb and film_id):
-                mem_cache[key] = (kp, imdb)       # есть в БД — используем и кэшируем
-            elif pool is not None and not api_exhausted:
-                in_window = from_date is None or start_day is None or start_day >= from_date
-                if args.max_api_calls is not None and stats["api_calls"] >= args.max_api_calls:
-                    api_exhausted, exhausted_reason = True, "лимит --max-api-calls"
-                    mem_cache[key] = (kp, imdb)   # на время этого прогона — как есть
-                elif in_window:
-                    try:                          # API-запрос только для актуальных дат
-                        if kp and not imdb and film_id:
-                            # KP уже известен из старой записи — дозапрашиваем только детали
-                            _, d_imdb = pool.details(film_id)
-                            stats["api_calls"] += 1
-                            if d_imdb is not None:
-                                imdb = d_imdb
-                                save_rating(conn, key, title_text, kp, imdb, film_id, "", None)
-                        else:
-                            r_kp, film_id, name, year = pool.search(title_text)
-                            stats["api_calls"] += 1
-                            if film_id is not None and not kp_only:
-                                d_kp, d_imdb = pool.details(film_id)   # за IMDb-рейтингом
-                                if d_kp is not None:
-                                    r_kp = d_kp
-                                imdb = d_imdb
-                            else:
-                                imdb = None
-                            save_rating(conn, key, title_text, r_kp, imdb, film_id, name, year)
-                            kp = r_kp
-                            if film_id is None:
-                                stats["api_notfound"] += 1
+            kp = imdb = None
+            store = True
+            row, how = get_rating(conn, key, year)
+            if row is not None:
+                stats["cache_hits"] += 1
+                if how != "exact":
+                    stats["db_reused"] += 1     # тот же фильм под другим написанием/годом
+                kp, imdb = row["kp_rating"], row["imdb_rating"]
+                kp_id = row["kinopoisk_id"]
+                # KP известен, IMDb нет — дозапрашиваем только детали (1 запрос)
+                if not kp_only and kp and not imdb and kp_id and may_query():
+                    try:
+                        _, d_imdb = pool.details(kp_id)
+                        stats["api_calls"] += 1
+                        if d_imdb is not None:
+                            imdb = d_imdb
+                            save_rating(conn, key, row["year"] or 0, title_text, kp, imdb,
+                                        kp_id, row["kinopoisk_film_name"],
+                                        row["kinopoisk_film_year"])
                     except QuotaExhausted as e:
                         api_exhausted, exhausted_reason = True, str(e)
                     except Exception as e:
-                        # не кэшируем — повторим при следующем показе
                         stats["api_errors"] += 1
                         if verbose:
-                            print(f"    ! ошибка API для «{title_text[:50]}»: {e}")
-                    else:
-                        mem_cache[key] = (kp, imdb)   # результат поиска — в кэш прогона
-                else:
+                            print(f"    ! ошибка API (детали) для «{title_text[:50]}»: {e}")
+            elif pool is not None and not api_exhausted:
+                if args.max_api_calls is not None and stats["api_calls"] >= args.max_api_calls:
+                    api_exhausted, exhausted_reason = True, "лимит --max-api-calls"
+                elif not in_window():
                     stats["window_skips"] += 1
-                    # не кэшируем: позже может быть актуальный показ этого фильма
+                    store = False       # позже может быть актуальный показ этого фильма
+                else:
+                    try:
+                        r_kp, kp_id, name, k_year = pool.search(title_text)
+                        stats["api_calls"] += 1
+                        if kp_id is not None and not kp_only:
+                            d_kp, d_imdb = pool.details(kp_id)   # за IMDb-рейтингом
+                            if d_kp is not None:
+                                r_kp = d_kp
+                            imdb = d_imdb
+                        save_rating(conn, key, year, title_text, r_kp, imdb, kp_id, name, k_year)
+                        kp = r_kp
+                        if kp_id is None:
+                            stats["api_notfound"] += 1
+                    except QuotaExhausted as e:
+                        api_exhausted, exhausted_reason = True, str(e)
+                    except Exception as e:
+                        stats["api_errors"] += 1     # не кэшируем — повторим при следующем показе
+                        if verbose:
+                            print(f"    ! ошибка API для «{title_text[:50]}»: {e}")
+            if store:
+                mem_cache[mk] = (kp, imdb)
 
-        kp_v, imdb_v = mem_cache.get(key, (None, None))
         parts = []
-        s_kp, s_imdb = fmt_rating(kp_v), fmt_rating(imdb_v)
+        s_kp, s_imdb = fmt_rating(kp), fmt_rating(imdb)
         if s_kp is not None:
             parts.append(f"KP: {s_kp}")
         if s_imdb is not None:
@@ -603,11 +871,9 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
         return ""
 
     with open_epg_text(src_path) as fin, gzip.open(out_path, "wb") as fout:
-        in_prog = False          # внутри <programme> целевого канала
-        title_done = False       # заголовок уже обработан/не найден
-        start_day = None         # дата старта текущего programme
+        in_prog = False
+        title_done = False
         multiline_buf = []
-
         for line in fin:
             term = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
             out_line = line
@@ -615,10 +881,10 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
             if in_prog and not title_done:
                 tm = TITLE_LINE_RE.match(line)
                 if tm:
-                    inner = html.unescape(tm.group(2)).strip()
+                    raw = _RATING_SUFFIX_RE.sub("", tm.group(2)).rstrip()
+                    inner = html.unescape(raw).strip()
                     suffix = handle_title(inner) if inner else ""
-                    out_line = (tm.group(1) + tm.group(2) + suffix
-                                + tm.group(3) + tm.group(4) + term)
+                    out_line = tm.group(1) + raw + suffix + tm.group(3) + tm.group(4) + term
                     title_done = True
                 elif "<title" in line:
                     # редкий многострочный <title>: ждём закрывающий тег
@@ -626,17 +892,24 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
                     out_line = None
                     if "</title>" in line:
                         full = "".join(multiline_buf)
-                        m2 = re.search(r"(<title(?:\s[^>]*)?>)(.*?)(</title>)(.*)$",
-                                       full, re.S)
+                        m2 = re.search(r"(<title(?:\s[^>]*)?>)(.*?)(</title>)(.*)$", full, re.S)
                         if m2:
-                            inner = html.unescape(m2.group(2)).strip()
+                            raw = _RATING_SUFFIX_RE.sub("", m2.group(2)).rstrip()
+                            inner = html.unescape(raw).strip()
                             suffix = handle_title(inner) if inner else ""
-                            out_line = (m2.group(1) + m2.group(2) + suffix
-                                        + m2.group(3) + m2.group(4)) + term
+                            out_line = m2.group(1) + raw + suffix + m2.group(3) + m2.group(4)
+                        else:
+                            out_line = full
                         multiline_buf = []
-                    title_done = True
+                        title_done = True
                 elif "</programme>" in line:
+                    if multiline_buf:               # незакрытый <title> — отдаём как есть
+                        for b in multiline_buf:
+                            fout.write(b.encode("utf-8"))
+                        multiline_buf = []
                     stats["no_title"] += 1
+                    title_done = True
+
             if in_prog and "</programme>" in line and not multiline_buf:
                 in_prog = False
 
@@ -654,12 +927,11 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
             if out_line is not None:
                 fout.write(out_line.encode("utf-8"))
 
-            if verbose and stats["api_calls"] and \
-                    stats["api_calls"] % 50 == 0:
+            if verbose and stats["api_calls"] and stats["api_calls"] % 50 == 0:
                 print(f"    ... названий запрошено в API: {stats['api_calls']}", flush=True)
 
     if api_exhausted and not verbose:
-        print(f"\n  ! исчерпан {exhausted_reason} — часть названий будет "
+        print(f"\n! исчерпан {exhausted_reason} — часть названий будет "
               f"обработана при следующем запуске (счётчик в БД).")
     stats["unique_titles"] = len(seen_keys)
     return stats
@@ -680,27 +952,29 @@ def dry_run_stats(conn, src_path, target_ids):
             else:
                 tm = TITLE_LINE_RE.match(line)
                 if tm:
-                    k = norm_key(tm.group(2))
-                    if k:
+                    k = title_key(tm.group(2))
+                    if k[0]:
                         seen.add(k)
                     in_prog = False
                 elif "</programme>" in line:
                     in_prog = False
-    cached = 0
-    for k in seen:
-        kp, imdb, _, valid = get_ratings_row(conn, k)
-        if valid and (kp or imdb):
-            cached += 1
+    for key, year in seen:
+        row, _how = get_rating(conn, key, year)
+        if row is None:
+            stats["need_api"] += 1
+        elif row["kp_rating"] or row["imdb_rating"]:
+            stats["titled"] += 1
+        else:
+            stats["cached_no_rating"] += 1
     stats["titles"] = len(seen)
-    stats["titled"] = cached
-    stats["no_rating"] = len(seen) - cached
+    stats["unique_titles"] = len(seen)
+    stats["no_rating"] = len(seen) - stats["titled"]
     return stats
 
 
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
-
 def out_path_for(input_path):
     """epg.xml.gz -> epg_rated.xml.gz ; epg.xml -> epg_rated.xml (расширения сохраняем)."""
     stem, exts = input_path, []
@@ -715,8 +989,6 @@ def out_path_for(input_path):
 
 
 def main(argv=None):
-    global DAILY_LIMIT
-
     ap = argparse.ArgumentParser(
         description="Рейтинги Кинопоиска/IMDb для каналов «Кино» в EPG (XMLTV).")
     ap.add_argument("--input", default=DEFAULT_INPUT,
@@ -725,20 +997,28 @@ def main(argv=None):
                     help="выходной архив (по умолчанию <имя>_rated.xml.gz)")
     ap.add_argument("--inplace", action="store_true",
                     help="записать результат поверх входного файла")
-    ap.add_argument("--playlist", default=None,
-                    help=f"m3u8 плейлист (по умолчанию {DEFAULT_PLAYLIST})")
+    ap.add_argument("--playlist", nargs="?", const=DEFAULT_PLAYLIST, default=None,
+                    help=f"пересчитать каналы группы «{KINO_GROUP}» из m3u8 и обновить их в БД "
+                         f"(без значения — {DEFAULT_PLAYLIST}). Без этого флага список каналов "
+                         f"берётся из БД как есть")
     ap.add_argument("--db", default=DEFAULT_DB,
                     help=f"файл SQLite БД (по умолчанию {DEFAULT_DB})")
     ap.add_argument("--fetch-url", default=DEFAULT_FETCH_URL,
                     help="URL EPG для скачивания, если входной файл отсутствует")
     ap.add_argument("--refresh", action="store_true",
                     help="всегда качать свежий EPG с --fetch-url перед обработкой")
-    ap.add_argument("--api-keys", default=None,
-                    help="ключ(и) API через запятую (иначе env KINOPOISK_API_KEYS/"
+    ap.add_argument("--api-keys", "--api-key", dest="api_keys", default=None,
+                    help="личные ключ(и) API через запятую (иначе env KINOPOISK_API_KEYS/"
                          "KINOPOISK_API_KEY / config.json)")
+    ap.add_argument("--public-api-key", default=None,
+                    help="публичный ключ API (иначе env PUBLIC_API_KEY / config.json); "
+                         "используется первым")
+    ap.add_argument("--public-daily-limit", type=int, default=PUBLIC_DAILY_LIMIT,
+                    help="дневной лимит публичного ключа (0 = без лимита, по умолчанию 0)")
+    ap.add_argument("--no-public-key", action="store_true",
+                    help="не использовать публичный ключ, только личные")
     ap.add_argument("--kp-only", action="store_true",
-                    help="только KP-рейтинги: не делать второй запрос за IMDb "
-                         "(вдвое меньше расход лимита)")
+                    help="только KP-рейтинги: не делать второй запрос за IMDb")
     ap.add_argument("--proxy", default=None,
                     help="прокси-префикс для API (напр. https://cors.kp556.workers.dev/); "
                          "используется автоматически после нескольких сбоев прямого доступа")
@@ -747,13 +1027,11 @@ def main(argv=None):
     ap.add_argument("--max-api-calls", type=int, default=None,
                     help="лимит поисковых операций в этом запуске (страховка)")
     ap.add_argument("--daily-limit", type=int, default=DAILY_LIMIT,
-                    help=f"дневной лимит НА КАЖДЫЙ КЛЮЧ (по умолчанию {DAILY_LIMIT})")
+                    help=f"дневной лимит НА КАЖДЫЙ личный ключ (по умолчанию {DAILY_LIMIT})")
     ap.add_argument("--dry-run", action="store_true",
                     help="не писать выходной файл и не дёргать API — только статистика")
     ap.add_argument("--verbose", action="store_true", help="подробный вывод")
     args = ap.parse_args(argv)
-
-    DAILY_LIMIT = args.daily_limit
 
     t0 = time.time()
     print(f"== EPG rating: {args.input}")
@@ -765,39 +1043,49 @@ def main(argv=None):
         print(f"   сохранено: {args.input}")
     if not os.path.exists(args.input):
         sys.exit(f"файл не найден: {args.input} (можно указать --fetch-url/--refresh)")
-
     out_path = args.output or (args.input if args.inplace else out_path_for(args.input))
 
-    # --- БД и каналы --------------------------------------------------------
+    # --- БД, ключи ----------------------------------------------------------
     conn = open_db(args.db)
-    keys, key_src = load_api_keys(args, verbose=args.verbose)
-    pool = None if args.dry_run else ApiPool(conn, keys, DAILY_LIMIT,
-                                             proxy=args.proxy, verbose=args.verbose)
-    if pool is not None:
-        total_quota = len(keys) * DAILY_LIMIT
-        print(f"-- API-ключей: {len(keys)} (источник: {key_src}) | "
-              f"дневной бюджет: до {total_quota} запросов")
+    keys, public_key, key_src, pub_src = load_api_keys(args)
 
-    total_in_db = conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0]
+    pool = None
+    if not args.dry_run:
+        if keys or public_key:
+            pool = ApiPool(conn, keys, public_key=public_key, daily_limit=args.daily_limit,
+                           public_daily_limit=args.public_daily_limit,
+                           proxy=args.proxy, verbose=args.verbose)
+            pub_lim = ("без дневного лимита" if args.public_daily_limit <= 0
+                       else f"{args.public_daily_limit}/день")
+            print(f"-- API: публичный ключ …{_key_id(public_key)} ({pub_lim})" if public_key
+                  else "-- API: публичный ключ не задан")
+            print(f"   личных ключей: {len(keys)} (источник: {key_src or '—'}) | "
+                  f"по {args.daily_limit}/день, бюджет {len(keys) * args.daily_limit}"
+                  + (f" | публичный: {pub_src}" if public_key else ""))
+        else:
+            print("   ! API-ключи не заданы — используются только записи из локальной БД")
+
     ratings_total = conn.execute("SELECT COUNT(*) FROM ratings").fetchone()[0]
-
     if args.playlist:
-        n_new = save_playlist_channels(conn, args.playlist, KINO_GROUP)
-        
-        print(f"-- БД: {args.db} | каналов из «{KINO_GROUP}» в списке: {total_in_db} "
-            f"(записано из плейлиста: {n_new}) | записей рейтингов: {ratings_total}")
-    
-    print(f"-- БД: {args.db} | каналов из «{KINO_GROUP}» в списке: {total_in_db} "
-        f" записей рейтингов: {ratings_total}")
-    # --- проход 1: названия -> epg_id ---------------------------------------
+        if not os.path.exists(args.playlist):
+            sys.exit(f"плейлист не найден: {args.playlist}")
+        n_new, n_del = save_playlist_channels(conn, args.playlist, KINO_GROUP)
+        print(f"-- плейлист {args.playlist}: каналов группы «{KINO_GROUP}»: {n_new}"
+              + (f" | удалено устаревших: {n_del}" if n_del else ""))
+    total_in_db = conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0]
+    print(f"-- БД: {args.db} | каналов «{KINO_GROUP}»: {total_in_db} | "
+          f"записей рейтингов: {ratings_total}")
+    if not total_in_db:
+        print(f"   ! список каналов пуст — запустите с --playlist [{DEFAULT_PLAYLIST}]")
+
+    # --- проход 1: названия каналов -> epg_id -------------------------------
     with open_epg_text(args.input) as f1:
         name2ids = build_name_to_ids(f1)
-
     target_ids, unmatched = set(), []
     for num, cname in conn.execute("SELECT num,name FROM channels"):
         ids = name2ids.get(cname.strip())
         if ids:
-            i = next(iter(ids))
+            i = sorted(ids)[0]
             target_ids.add(i)
             conn.execute("UPDATE channels SET epg_id=? WHERE num=?", (i, num))
         else:
@@ -809,44 +1097,47 @@ def main(argv=None):
         print(f"     (нет в EPG) #{num} {cname}")
 
     # --- проход 2: рейтинги -------------------------------------------------
-    if pool is not None and not keys:
-        print("   ! API-ключи не заданы — используются только записи из локальной БД")
-
     if args.dry_run:
         stats = dry_run_stats(conn, args.input, target_ids)
     else:
         stats = process_epg(conn, args.input, out_path, target_ids, pool, args)
-        if pool is not None:
-            stats["http_requests"] = pool.http_requests
+    if pool is not None:
+        stats["http_requests"] = pool.http_requests
+        stats["public_requests"] = pool.public_requests
 
     print(f"== готово за {time.time() - t0:.1f} c")
     print("-- итоги:")
-    print(f"   программ целевых каналов:       {stats.get('programmes', 0)}")
-    print(f"   заголовков просмотрено:         {stats.get('titles', 0)} "
-          f"(уникальных названий: {stats.get('unique_titles', stats.get('titles', 0))})")
-    print(f"   получено рейтингов (в EPG):     {stats.get('titled', 0)}")
-    if not args.dry_run:
-        print(f"   поисковых операций в API:       {stats.get('api_calls', 0)} "
-              f"(HTTP-запросов: {stats.get('http_requests', 0)}, "
-              f"ошибок: {stats.get('api_errors', 0)}, не найдено: {stats.get('api_notfound', 0)})")
+    print(f"   программ целевых каналов:        {stats.get('programmes', 0)}")
+    print(f"   заголовков просмотрено:          {stats.get('titles', 0)} "
+          f"(уникальных названий: {stats.get('unique_titles', 0)})")
+    print(f"   получено рейтингов (в EPG):      {stats.get('titled', 0)}")
+    if args.dry_run:
+        print(f"   уже в локальной БД:              {stats.get('titled', 0)} "
+              f"(в кэше без рейтинга: {stats.get('cached_no_rating', 0)})")
+        print(f"   потребовали бы запросов к API:   {stats.get('need_api', 0)}")
     else:
-        print(f"   из них уже в локальной БД:      {stats.get('titled', 0)} "
-              f"(остальные потребовали бы запросы к API)")
-    if stats.get("window_skips"):
-        print(f"   пропущено (дата раньше сегодня): {stats['window_skips']}")
-    if not args.dry_run:
+        print(f"   взято из БД (без API):           {stats.get('cache_hits', 0)} "
+              f"(в т.ч. повторы названий: {stats.get('db_reused', 0)})")
+        print(f"   поисковых операций в API:        {stats.get('api_calls', 0)} "
+              f"(HTTP-запросов: {stats.get('http_requests', 0)}, "
+              f"публичным ключом: {stats.get('public_requests', 0)}, "
+              f"ошибок: {stats.get('api_errors', 0)}, не найдено: {stats.get('api_notfound', 0)})")
+        if stats.get("window_skips"):
+            print(f"   пропущено (дата раньше сегодня): {stats['window_skips']}")
         size = os.path.getsize(out_path) / 1e6 if os.path.exists(out_path) else 0
-        print(f"   выходной архив:               {out_path} ({size:.1f} МБ)")
-
-    # остаток лимита по ключам на сегодня
-    rows = conn.execute("SELECT key_id, SUM(count) FROM api_usage WHERE day=? GROUP BY key_id",
-                        (date.today().isoformat(),)).fetchall()
-    if rows:
-        used_total = sum(c for _, c in rows)
-        print(f"   использовано API-лимитов за сегодня: {used_total} "
-              f"(всего доступно по ключам: {len(keys) * DAILY_LIMIT})")
-        for kid, cnt in rows:
-            print(f"     ключ …{kid}: {cnt}/{DAILY_LIMIT}")
+        print(f"   выходной архив:                  {out_path} ({size:.1f} МБ)")
+        if pool is not None:
+            print("-- расход лимитов за сегодня:")
+            used_total = 0
+            for k in pool.keys:
+                cnt = pool.used.get(k, 0)
+                used_total += cnt
+                lim = pool.limit_for(k)
+                lim_s = "∞" if lim <= 0 else str(lim)
+                mark = " (публичный)" if pool.is_public(k) else ""
+                state = " [отключён]" if k in pool.bad else ""
+                print(f"     ключ …{_key_id(k)}{mark}: {cnt}/{lim_s}{state}")
+            print(f"   всего запросов сегодня: {used_total}")
     conn.close()
 
 

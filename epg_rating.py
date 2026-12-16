@@ -648,11 +648,11 @@ def _row_score(r):
             r.get("imdb_rating") or 0.0,
             r.get("fetched_at") or "")
 
-
+"""
 def _migrate_ratings(conn):
-    """v2 -> v3: film_id/film_name/film_year -> kinopoisk_*, добавляется year,
-    norm_key пересчитывается без года, повторы склеиваются. Данные сохраняются.
-    """
+    # v2 -> v3: film_id/film_name/film_year -> kinopoisk_*, добавляется year,
+    # norm_key пересчитывается без года, повторы склеиваются. Данные сохраняются.
+    
     cols = {r[1] for r in conn.execute("PRAGMA table_info(ratings)")}
     if not cols or ("year" in cols and "kinopoisk_id" in cols):
         return
@@ -706,13 +706,13 @@ def _migrate_usage(conn):
         conn.execute("DROP TABLE api_usage_old")
         conn.commit()
         print("-- БД: таблица api_usage обновлена (добавлены kind/disabled)")
-
+"""
 
 def open_db(path):
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
-    _migrate_ratings(conn)
-    _migrate_usage(conn)
+    #_migrate_ratings(conn)
+    #_migrate_usage(conn)
     conn.executescript(SCHEMA)
     return conn
 

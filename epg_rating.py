@@ -8,7 +8,9 @@ epg_rating.py — добавляет рейтинги Кинопоиска / IMD
   2. Список каналов группы «Кино» берётся из локальной БД (SQLite). Пересчитывается из
      playlist.m3u8 ТОЛЬКО при запуске с --playlist (иначе список в БД не трогается).
   3. По названиям каналов находит их id в EPG (<channel> / display-name).
-  4. Для каждого <programme> этих каналов ищет рейтинг:
+  4. Для каждого <programme> целевых каналов сначала проверяется длительность:
+     stop - start >= MIN_FILM_MINUTES (70 мин, --min-film-minutes) — иначе это не
+     фильм, и запросов к БД/API не делается. Затем ищет рейтинг:
        а) в локальной БД: ключ = (нормализованное название БЕЗ года, год из названия);
           если точной записи нет — переиспользуется запись того же фильма, найденная
           по году на Кинопоиске или единственная запись по названию (без запроса к API);
@@ -26,6 +28,10 @@ epg_rating.py — добавляет рейтинги Кинопоиска / IMD
     скрипт переключается на личные ключи:
     --api-keys "К1,К2" | env KINOPOISK_API_KEYS / KINOPOISK_API_KEY | config.json
   * личные ключи используются по кругу, дневной лимит на каждый (--daily-limit, 500).
+  * расход по ключу сверяется с сервером (GET /api/v1/api_keys/{apiKey}, поле
+    dailyQuota): при старте — для каждого ключа, при ответе 402 — перепроверка.
+    Если dailyQuota.used >= dailyQuota.value, ключ действительно исчерпан —
+    скрипт переходит к следующему ключу.
 
 Примеры:
   python epg_rating.py --playlist            # заполнить/обновить каналы из playlist.m3u8 и обработать
@@ -60,6 +66,7 @@ from datetime import date, datetime
 API_BASE = "https://kinopoiskapiunofficial.tech/"
 SEARCH_URL = "/api/v2.1/films/search-by-keyword"   # keyword=...&page=N  (лимит ~5 зап/сек)
 DETAILS_URL = "/api/v2.2/films/%d"                 # полные данные фильма, в т.ч. ratingImdb
+QUOTA_URL = "/api/v1/api_keys/%s"                  # GET /api/v1/api_keys/{apiKey} — квоты ключа
 
 DAILY_LIMIT = 500           # запросов в день НА КАЖДЫЙ личный ключ
 PUBLIC_DAILY_LIMIT = 0      # дневной лимит публичного ключа; 0 = не ограничиваем
@@ -68,6 +75,8 @@ REQUEST_INTERVAL = 0.25     # пауза между любыми HTTP-запро
 NOT_FOUND_TTL_DAYS = 30     # как долго кэшируем отрицательный результат поиска
 YEAR_REUSE_TOLERANCE = 1    # насколько может отличаться год Кинопоиска, чтобы переиспользовать запись
 YEAR_SEARCH_TOLERANCE = 10  # максимальная разница лет при выборе фильма из результатов поиска
+MIN_FILM_MINUTES = 70       # минимальная длительность <programme> (stop - start),
+                            # чтобы считаться фильмом; короче — не фильм, запросов к БД/API нет
 
 DEFAULT_INPUT = "epg.xml.gz"
 DEFAULT_PLAYLIST = "playlist.m3u8"
@@ -275,7 +284,8 @@ def load_api_keys(args):
 
 
 class ApiPool:
-    """Пул ключей: сначала публичный, затем личные по кругу. Учёт лимитов в БД."""
+    """Пул ключей: сначала публичный, затем личные по кругу. Учёт лимитов в БД
+    плюс сверка с сервером (GET /api/v1/api_keys/{apiKey}, dailyQuota)."""
 
     def __init__(self, conn, keys, public_key=None, daily_limit=DAILY_LIMIT,
                  public_daily_limit=PUBLIC_DAILY_LIMIT, proxy=None, verbose=False):
@@ -366,6 +376,74 @@ class ApiPool:
         else:
             self._disable(key, "http402")   # у «безлимитного» публичного ключа лимит всё же кончился
 
+    # -- серверная сверка квот (GET /api/v1/api_keys/{apiKey}) -----------------
+    def _server_daily_quota(self, key):
+        """Спрашивает у API дневную квоту ключа. -> (value, used) | None (сбой/не JSON).
+        Служебный запрос: в ротацию ключей не входит, счётчик не инкрементирует.
+        """
+        base = self.proxy if (self.proxy and self.direct_fails >= 3) else API_BASE
+        url = base + (QUOTA_URL % urllib.parse.quote(str(key), safe=""))
+        self.http_requests += 1
+        time.sleep(REQUEST_INTERVAL)
+        req = urllib.request.Request(url, headers={
+            "x-api-key": key, "Content-Type": "application/json",
+            "User-Agent": "epg-kinorating/3.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = json.load(r)
+            if base == API_BASE:
+                self.direct_fails = 0
+        except Exception:
+            return None
+        q = (data or {}).get("dailyQuota") or {}
+        try:
+            return int(q.get("value")), int(q.get("used"))
+        except (TypeError, ValueError):
+            return None
+
+    def _verify_quota(self, key):
+        """Сверяет локальный счётчик ключа с сервером (dailyQuota).
+        -> True  — сервер подтвердил: used >= value (ключ действительно исчерпан);
+        -> False — сервер ответил: used < value (запас ещё есть, счётчик скорректирован);
+        -> None  — сервер не ответил/не распознан (верим локальному счёту и 402).
+        """
+        res = self._server_daily_quota(key)
+        if res is None:
+            return None
+        value, used = res
+        local = self.used.get(key, 0)
+        if used != local:
+            self.used[key] = used
+            self.conn.execute(
+                "INSERT INTO api_usage(day,key_id,kind,count) VALUES(?,?,?,?) "
+                "ON CONFLICT(day,key_id) DO UPDATE SET count=MAX(count,excluded.count)",
+                (self.today, _key_id(key), self._kind(key), used))
+            self.conn.commit()
+            if self.verbose:
+                print(f"   ~ ключ …{_key_id(key)}: расход скорректирован "
+                      f"{local} -> {used} (по данным API)")
+        if value > 0:
+            return used >= value
+        return None            # value = 0 — дневная квота сервером не задана
+
+    def sync_quotas(self):
+        """Перед стартом: подтягивает реальный расход по каждому ключу с сервера —
+        локальный счётчик в БД может отставать (другой запуск/машина с тем же ключом).
+        -> сколько ключей сервер подтвердил как исчерпанные.
+        """
+        confirmed = 0
+        for k in self.keys:
+            ex = self._verify_quota(k)
+            if ex is True:
+                confirmed += 1
+                print(f"   ! ключ …{_key_id(k)}"
+                      f"{' (публичный)' if self.is_public(k) else ''}: сервер подтвердил "
+                      f"исчерпание дневной квоты")
+            elif self.verbose:
+                state = "исчерпан" if ex else f"остаток есть"
+                print(f"     ключ …{_key_id(k)}: расход {self.used.get(k, 0)} — {state}")
+        return confirmed
+
     def next_key(self):
         """Публичный ключ (пока жив), затем личные по кругу; None — все недоступны."""
         if self.public_key and not self.public_off and self.public_key not in self.bad \
@@ -417,9 +495,16 @@ class ApiPool:
                         self._disable(key, last_status)
                         rotate = True
                         break
-                    if e.code == 402:               # исчерпан лимит именно этого ключа
-                        self._exhaust(key)
-                        rotate = True
+                    if e.code == 402:               # API вернул «лимит» — перепроверяем на сервере
+                        confirmed = self._verify_quota(key)
+                        if confirmed is None:
+                            confirmed = True        # сервер не ответил — верим 402
+                        if confirmed:
+                            self._exhaust(key)      # dailyQuota.used >= value — ключ исчерпан
+                        elif self.verbose:
+                            print(f"   ~ 402 по ключу …{_key_id(key)} не подтвердился "
+                                  f"(запас ещё есть) — счётчик сверен, ключ остаётся в пуле")
+                        rotate = True               # запрос уже потрачен — пробуем следующий ключ
                         break
                     if e.code in (429, 451, 500, 502, 503, 504) and attempt == 1:
                         if base == API_BASE:
@@ -744,11 +829,31 @@ CHAN_START_RE = re.compile(r'<channel id="([^"]+)"\s*>')
 DISP_NAME_RE = re.compile(r"<display-name(?:\s[^>]*)?>(.*?)</display-name>")
 PROG_START_RE = re.compile(r'^\s*<programme\s[^>]*?channel="([^"]+)"')
 TITLE_LINE_RE = re.compile(r"^(\s*<title(?:\s[^>]*)?>)(.*?)(</title>)([^\r\n]*)([\r\n]*)$")
+_PROG_START_TIME_RE = re.compile(r'start="(\d{8})(\d{6})')
+_PROG_STOP_TIME_RE = re.compile(r'stop="(\d{8})(\d{6})')
+
+
+def programme_minutes(line):
+    """Длительность <programme> в минутах (stop - start).
+    None — время не распознано (тогда показ НЕ считается коротким)."""
+    m1, m2 = _PROG_START_TIME_RE.search(line), _PROG_STOP_TIME_RE.search(line)
+    if not (m1 and m2):
+        return None
+    try:
+        t1 = datetime.strptime(m1.group(1) + m1.group(2), "%Y%m%d%H%M%S")
+        t2 = datetime.strptime(m2.group(1) + m2.group(2), "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+    return (t2 - t1).total_seconds() / 60.0
 
 
 def open_epg_text(path):
-    if path.endswith(".gz"):
-        return io.TextIOWrapper(gzip.open(path, "rb"), encoding="utf-8", newline="")
+    """Текстовый поток EPG. gzip определяется по магическим байтам (\\x1f\\x8b),
+    а не по расширению: выходной файл всегда пишется как gzip, даже если имя .xml.
+    """
+    with open(path, "rb") as probe:
+        if probe.read(2) == b"\x1f\x8b":
+            return io.TextIOWrapper(gzip.open(path, "rb"), encoding="utf-8", newline="")
     return open(path, encoding="utf-8", newline="")
 
 
@@ -780,6 +885,7 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
     kp_only = args.kp_only
     mem_cache = {}          # (norm_key, year) -> (kp, imdb) — на время этого прогона
     seen_keys = set()
+    dur_ok = True           # текущий <programme> достаточно длинный, чтобы быть фильмом
     api_exhausted = False
     exhausted_reason = ""
     start_day = None
@@ -799,6 +905,9 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
             stats["no_rating"] += 1
             return ""
         stats["titles"] += 1
+        if not dur_ok:                      # короткий показ (< MIN_FILM_MINUTES) — не фильм
+            stats["short_skips"] += 1
+            return ""
         mk = (key, year)
         seen_keys.add(mk)
 
@@ -870,7 +979,15 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
         stats["no_rating"] += 1
         return ""
 
-    with open_epg_text(src_path) as fin, gzip.open(out_path, "wb") as fout:
+    # --inplace: вход и выход — один файл; gzip.open(out,"wb") усёк бы его прямо
+    # во время чтения. Пишем во временный файл и атомарно заменяем им исходный.
+    write_path = out_path
+    inplace = (os.path.exists(out_path) and os.path.exists(src_path)
+               and os.path.samefile(src_path, out_path))
+    if inplace:
+        write_path = out_path + ".tmp"
+
+    with open_epg_text(src_path) as fin, gzip.open(write_path, "wb") as fout:
         in_prog = False
         title_done = False
         multiline_buf = []
@@ -886,8 +1003,9 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
                     suffix = handle_title(inner) if inner else ""
                     out_line = tm.group(1) + raw + suffix + tm.group(3) + tm.group(4) + term
                     title_done = True
-                elif "<title" in line:
-                    # редкий многострочный <title>: ждём закрывающий тег
+                elif "<title" in line or multiline_buf:
+                    # редкий многострочный <title>: буферизуем ВСЕ строки до </title>,
+                    # иначе промежуточные строки запишутся без открывающего тега
                     multiline_buf.append(line)
                     out_line = None
                     if "</title>" in line:
@@ -917,6 +1035,9 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
                 pm = PROG_START_RE.match(line)
                 if pm and pm.group(1) in target_ids:
                     stats["programmes"] += 1
+                    mins = programme_minutes(line)
+                    # stop - start не распознан -> не считаем коротким (лишняя проверка не вредит)
+                    dur_ok = mins is None or mins >= args.min_film_minutes
                     sm = re.search(r'start="(\d{8})', line)
                     try:
                         start_day = datetime.strptime(sm.group(1), "%Y%m%d").date() if sm else None
@@ -930,6 +1051,10 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
             if verbose and stats["api_calls"] and stats["api_calls"] % 50 == 0:
                 print(f"    ... названий запрошено в API: {stats['api_calls']}", flush=True)
 
+    # --inplace: атомарно заменяем исходный файл готовым (иначе — обычный выход)
+    if inplace:
+        os.replace(write_path, out_path)
+
     if api_exhausted and not verbose:
         print(f"\n! исчерпан {exhausted_reason} — часть названий будет "
               f"обработана при следующем запуске (счётчик в БД).")
@@ -937,26 +1062,51 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
     return stats
 
 
-def dry_run_stats(conn, src_path, target_ids):
-    """Считает статистику без записи и без API."""
+def dry_run_stats(conn, src_path, target_ids, min_film_minutes=MIN_FILM_MINUTES):
+    """Считает статистику без записи и без API. Короткие показы (< min_film_minutes)
+    пропускаются так же, как в process_epg — они не потребовали бы запросов к API."""
     stats = collections.Counter()
     seen = set()
     in_prog = False
+    dur_ok = True
+    ml_buf = []               # буфер многострочного <title> (только для статистики)
     with open_epg_text(src_path) as fin:
         for line in fin:
             if not in_prog:
                 pm = PROG_START_RE.match(line)
                 if pm and pm.group(1) in target_ids:
                     stats["programmes"] += 1
+                    mins = programme_minutes(line)
+                    dur_ok = mins is None or mins >= min_film_minutes
                     in_prog = True
             else:
                 tm = TITLE_LINE_RE.match(line)
                 if tm:
-                    k = title_key(tm.group(2))
-                    if k[0]:
-                        seen.add(k)
+                    if dur_ok:
+                        k = title_key(tm.group(2))
+                        if k[0]:
+                            seen.add(k)
+                    else:
+                        stats["short_skips"] += 1
                     in_prog = False
+                elif ml_buf:
+                    # продолжаем копить строки многострочного <title>
+                    ml_buf.append(line)
+                    if "</title>" in line:
+                        full = "".join(ml_buf)
+                        m2 = re.search(r"<title(?:\s[^>]*)?>(.*?)</title>", full, re.S)
+                        if m2 and dur_ok:
+                            k = title_key(m2.group(1))
+                            if k[0]:
+                                seen.add(k)
+                        elif not dur_ok:
+                            stats["short_skips"] += 1
+                        ml_buf = []
+                        in_prog = False
+                elif "<title" in line:
+                    ml_buf = [line]          # начало многострочного <title>
                 elif "</programme>" in line:
+                    ml_buf = []
                     in_prog = False
     for key, year in seen:
         row, _how = get_rating(conn, key, year)
@@ -1026,6 +1176,10 @@ def main(argv=None):
                     help="искать рейтинги для всех дат EPG, а не только начиная с сегодняшней")
     ap.add_argument("--max-api-calls", type=int, default=None,
                     help="лимит поисковых операций в этом запуске (страховка)")
+    ap.add_argument("--min-film-minutes", type=int, default=MIN_FILM_MINUTES,
+                    help=f"минимальная длительность показа (stop - start) в минутах, чтобы "
+                         f"считать его фильмом; короче — запросов к БД/API нет "
+                         f"(по умолчанию {MIN_FILM_MINUTES})")
     ap.add_argument("--daily-limit", type=int, default=DAILY_LIMIT,
                     help=f"дневной лимит НА КАЖДЫЙ личный ключ (по умолчанию {DAILY_LIMIT})")
     ap.add_argument("--dry-run", action="store_true",
@@ -1062,6 +1216,9 @@ def main(argv=None):
             print(f"   личных ключей: {len(keys)} (источник: {key_src or '—'}) | "
                   f"по {args.daily_limit}/день, бюджет {len(keys) * args.daily_limit}"
                   + (f" | публичный: {pub_src}" if public_key else ""))
+            exhausted = pool.sync_quotas()   # сверка расхода с сервером до первого запроса
+            if exhausted:
+                print(f"   сервер подтвердил исчерпание дневной квоты: {exhausted} из {len(pool.keys)}")
         else:
             print("   ! API-ключи не заданы — используются только записи из локальной БД")
 
@@ -1098,7 +1255,7 @@ def main(argv=None):
 
     # --- проход 2: рейтинги -------------------------------------------------
     if args.dry_run:
-        stats = dry_run_stats(conn, args.input, target_ids)
+        stats = dry_run_stats(conn, args.input, target_ids, args.min_film_minutes)
     else:
         stats = process_epg(conn, args.input, out_path, target_ids, pool, args)
     if pool is not None:
@@ -1124,6 +1281,9 @@ def main(argv=None):
               f"ошибок: {stats.get('api_errors', 0)}, не найдено: {stats.get('api_notfound', 0)})")
         if stats.get("window_skips"):
             print(f"   пропущено (дата раньше сегодня): {stats['window_skips']}")
+        if stats.get("short_skips"):
+            print(f"   пропущено (не фильм, < {args.min_film_minutes} мин): "
+                  f"{stats['short_skips']}")
         size = os.path.getsize(out_path) / 1e6 if os.path.exists(out_path) else 0
         print(f"   выходной архив:                  {out_path} ({size:.1f} МБ)")
         if pool is not None:

@@ -100,7 +100,7 @@ _PREFIX_RE = re.compile(
     r"|мультипликационный\s+фильм)\b[\s.:,\-]*")
 # уже добавленный суффикс с рейтингами (чтобы не задваивать при повторной обработке)
 _RATING_SUFFIX_RE = re.compile(
-    r"\s+(?:KP\s*:\s*[\d.,]+\s*(?:/\s*IMDB\s*:\s*[\d.,]+)?|IMDB\s*:\s*[\d.,]+)\s*$",
+    r"\s+(?:КП\s*:\s*[\d.,]+\s*(?:/\s*IMDB\s*:\s*[\d.,]+)?|IMDB\s*:\s*[\d.,]+)\s*$",
     re.IGNORECASE)
 
 # «шум» в скобках: такие группы выбрасываются целиком, значимые («часть 1», «2 сезон») — остаются
@@ -648,7 +648,7 @@ def _row_score(r):
             r.get("imdb_rating") or 0.0,
             r.get("fetched_at") or "")
 
-"""
+
 def _migrate_ratings(conn):
     # v2 -> v3: film_id/film_name/film_year -> kinopoisk_*, добавляется year,
     # norm_key пересчитывается без года, повторы склеиваются. Данные сохраняются.
@@ -694,10 +694,6 @@ def _migrate_usage(conn):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(api_usage)")}
     if not cols:
         return
-    if "key_id" not in cols:            # совсем старая схема (PK=day) — счётчики не восстановить
-        conn.execute("DROP TABLE api_usage")
-        print("-- БД: сброшены старые счётчики лимитов (схема без key_id)")
-        return
     if "disabled" not in cols or "kind" not in cols:
         conn.execute("ALTER TABLE api_usage RENAME TO api_usage_old")
         conn.executescript(USAGE_SCHEMA)
@@ -706,13 +702,13 @@ def _migrate_usage(conn):
         conn.execute("DROP TABLE api_usage_old")
         conn.commit()
         print("-- БД: таблица api_usage обновлена (добавлены kind/disabled)")
-"""
+
 
 def open_db(path):
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
-    #_migrate_ratings(conn)
-    #_migrate_usage(conn)
+    _migrate_ratings(conn)
+    _migrate_usage(conn)
     conn.executescript(SCHEMA)
     return conn
 
@@ -970,7 +966,7 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
         parts = []
         s_kp, s_imdb = fmt_rating(kp), fmt_rating(imdb)
         if s_kp is not None:
-            parts.append(f"KP: {s_kp}")
+            parts.append(f". КП: {s_kp}")
         if s_imdb is not None:
             parts.append(f"IMDB: {s_imdb}")
         if parts:

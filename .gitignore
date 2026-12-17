@@ -9,6 +9,4 @@ epg.xml.gz
 /epg.xml
 /epg_rated.xml
 /.vscode
-test_duration.py
-test_quota.py
 exp.txt

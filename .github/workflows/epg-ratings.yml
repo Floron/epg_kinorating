@@ -19,11 +19,12 @@ jobs:
         with:
           python-version: "3.15"
 
-      - name: Cache ratings.db
-        uses: actions/cache@v4
-        with:
-          path: ./ratings.db
-          key: epg-ratings-db-${{ runner.os }}
+      # ВАЖНО: ratings.db НЕ кэшируется через actions/cache!
+      # БД отслеживается git (шаг "Commit and push results"), поэтому актуальный
+      # файл ratings.db уже присутствует после checkout. Статический ключ кэша
+      # "epg-ratings-db-<os>" всегда давал hit, и actions/cache разворачивал
+      # СТАРЫЙ снимок БД поверх checkout'а — вручную удалённые каналы возвращались
+      # в скрипт, а бот затем коммитил эту старую БД обратно в репозиторий.
 
       - name: Process EPG
         env:

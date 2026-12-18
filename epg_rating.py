@@ -40,6 +40,7 @@ epg_rating.py — добавляет рейтинги Кинопоиска / IMD
   python epg_rating.py --kp-only             # только KP-рейтинги (вдвое меньше запросов)
   python epg_rating.py --all-dates           # все даты EPG, а не только с сегодняшней
   python epg_rating.py --dry-run             # статистика без записи и без API
+  python epg_rating.py --time-limit-minutes 300  # лимит времени работы (Actions: 6 ч)
 """
 
 import argparse
@@ -77,6 +78,9 @@ YEAR_REUSE_TOLERANCE = 1    # насколько может отличаться
 YEAR_SEARCH_TOLERANCE = 10  # максимальная разница лет при выборе фильма из результатов поиска
 MIN_FILM_MINUTES = 70       # минимальная длительность <programme> (stop - start),
                             # чтобы считаться фильмом; короче — не фильм, запросов к БД/API нет
+MAX_RUN_MINUTES = 330       # лимит времени работы скрипта: GitHub Actions даёт заданию 6 часов,
+                            # 330 мин = 30 мин запаса. По достижении лимита обработка названий
+                            # прекращается, остаток файла дописывается как есть (--time-limit-minutes)
 
 DEFAULT_INPUT = "epg.xml.gz"
 DEFAULT_PLAYLIST = "playlist.m3u8"
@@ -639,6 +643,12 @@ CREATE TABLE IF NOT EXISTS api_usage(
 
 SCHEMA = CHANNELS_SCHEMA + RATINGS_SCHEMA + USAGE_SCHEMA
 
+# Версия схемы БД: миграции (_migrate_ratings/_migrate_usage) выполняются только
+# ОДИН раз на файл БД — версия хранится в PRAGMA user_version. Ужемигрированные БД
+# миграции полностью пропускают.
+#   v3: ratings содержит year/kinopoisk_*, api_usage — kind/disabled.
+SCHEMA_VERSION = 3
+
 
 def _row_score(r):
     """Чем «лучше» запись при выборе из нескольких кандидатов/при дедупликации."""
@@ -705,10 +715,20 @@ def _migrate_usage(conn):
 
 
 def open_db(path):
+    """Открывает БД. Миграции запускаются только если PRAGMA user_version < SCHEMA_VERSION,
+    т.е. БД, один раз промингрированная, при следующих запусках не модифицируется."""
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
-    _migrate_ratings(conn)
-    _migrate_usage(conn)
+    try:
+        ver = conn.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.Error:
+        ver = 0
+    if ver < SCHEMA_VERSION:
+        _migrate_ratings(conn)
+        _migrate_usage(conn)
+        conn.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
+        conn.commit()
+        print(f"-- БД: схема обновлена до версии {SCHEMA_VERSION} (выполнены миграции)")
     conn.executescript(SCHEMA)
     return conn
 
@@ -885,12 +905,15 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
     api_exhausted = False
     exhausted_reason = ""
     start_day = None
+    time_up = False          # лимит времени: названия больше не обрабатываются
+    start_ts = time.monotonic()
+    limit_s = args.time_limit_minutes * 60 if args.time_limit_minutes > 0 else None
 
     def in_window():
         return from_date is None or start_day is None or start_day >= from_date
 
     def may_query():
-        return (pool is not None and not api_exhausted and in_window()
+        return (pool is not None and not api_exhausted and not time_up and in_window()
                 and (args.max_api_calls is None or stats["api_calls"] < args.max_api_calls))
 
     def handle_title(title_text):
@@ -987,11 +1010,21 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
         in_prog = False
         title_done = False
         multiline_buf = []
+        line_no = 0
         for line in fin:
+            line_no += 1
+            # лимит времени: сверяем часы раз в 4096 строк, чтобы не дёргать clock на каждой
+            if limit_s is not None and not time_up and (line_no & 4095) == 0 \
+                    and time.monotonic() - start_ts >= limit_s:
+                time_up = True
+                stats["timed_out"] = 1
+                print(f"\n! достигнут лимит времени ({args.time_limit_minutes} мин): "
+                      f"названия больше не обрабатываются, остаток файла дописывается как есть",
+                      flush=True)
             term = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
             out_line = line
 
-            if in_prog and not title_done:
+            if in_prog and not title_done and not time_up:
                 tm = TITLE_LINE_RE.match(line)
                 if tm:
                     raw = _RATING_SUFFIX_RE.sub("", tm.group(2)).rstrip()
@@ -1058,16 +1091,29 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
     return stats
 
 
-def dry_run_stats(conn, src_path, target_ids, min_film_minutes=MIN_FILM_MINUTES):
+def dry_run_stats(conn, src_path, target_ids, min_film_minutes=MIN_FILM_MINUTES,
+                  time_limit_minutes=MAX_RUN_MINUTES):
     """Считает статистику без записи и без API. Короткие показы (< min_film_minutes)
-    пропускаются так же, как в process_epg — они не потребовали бы запросов к API."""
+    пропускаются так же, как в process_epg — они не потребовали бы запросов к API.
+    По достижении time_limit_minutes подсчёт прекращается (как в process_epg)."""
     stats = collections.Counter()
     seen = set()
     in_prog = False
     dur_ok = True
     ml_buf = []               # буфер многострочного <title> (только для статистики)
+    time_up = False
+    start_ts = time.monotonic()
+    limit_s = time_limit_minutes * 60 if time_limit_minutes > 0 else None
+    line_no = 0
     with open_epg_text(src_path) as fin:
         for line in fin:
+            line_no += 1
+            if limit_s is not None and not time_up and (line_no & 4095) == 0 \
+                    and time.monotonic() - start_ts >= limit_s:
+                time_up = True
+                stats["timed_out"] = 1
+            if time_up:
+                continue
             if not in_prog:
                 pm = PROG_START_RE.match(line)
                 if pm and pm.group(1) in target_ids:
@@ -1180,6 +1226,10 @@ def main(argv=None):
                     help=f"дневной лимит НА КАЖДЫЙ личный ключ (по умолчанию {DAILY_LIMIT})")
     ap.add_argument("--dry-run", action="store_true",
                     help="не писать выходной файл и не дёргать API — только статистика")
+    ap.add_argument("--time-limit-minutes", type=int, default=MAX_RUN_MINUTES,
+                    help=f"лимит времени работы в минутах (GitHub Actions даёт заданию 6 ч; "
+                         f"по достижении лимита обработка названий прекращается, файл дописывается "
+                         f"как есть; 0 = без лимита; по умолчанию {MAX_RUN_MINUTES})")
     ap.add_argument("--verbose", action="store_true", help="подробный вывод")
     args = ap.parse_args(argv)
 
@@ -1251,7 +1301,8 @@ def main(argv=None):
 
     # --- проход 2: рейтинги -------------------------------------------------
     if args.dry_run:
-        stats = dry_run_stats(conn, args.input, target_ids, args.min_film_minutes)
+        stats = dry_run_stats(conn, args.input, target_ids, args.min_film_minutes,
+                              args.time_limit_minutes)
     else:
         stats = process_epg(conn, args.input, out_path, target_ids, pool, args)
     if pool is not None:
@@ -1294,6 +1345,9 @@ def main(argv=None):
                 state = " [отключён]" if k in pool.bad else ""
                 print(f"     ключ …{_key_id(k)}{mark}: {cnt}/{lim_s}{state}")
             print(f"   всего запросов сегодня: {used_total}")
+    if stats.get("timed_out"):
+        print(f"   ! достигнут лимит времени ({args.time_limit_minutes} мин) — остальные "
+              f"названия записаны без рейтинговых суффиксов")
     conn.close()
 
 

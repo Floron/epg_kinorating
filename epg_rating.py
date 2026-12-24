@@ -989,7 +989,7 @@ def process_epg(conn, src_path, out_path, target_ids, pool, args):
         parts = []
         s_kp, s_imdb = fmt_rating(kp), fmt_rating(imdb)
         if s_kp is not None:
-            parts.append(f". КП: {s_kp}")
+            parts.append(f"| КП: {s_kp}")
         if s_imdb is not None:
             parts.append(f"IMDB: {s_imdb}")
         if parts:

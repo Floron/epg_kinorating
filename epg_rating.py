@@ -22,10 +22,13 @@ epg_rating.py — добавляет рейтинги Кинопоиска / IMD
   6. Готовый EPG упаковывается обратно в .gz архив.
 
 Ключи API (base64-«встроенных» ключей больше нет):
-  * сначала используется ПУБЛИЧНЫЙ ключ: --public-api-key | env PUBLIC_API_KEY | config.json
-    (дневной лимит у него не гарантирован: --public-daily-limit, по умолчанию 0 = без лимита);
-  * после отказов публичного ключа (401/403/402 или PUBLIC_FAIL_THRESHOLD сбоев подряд)
-    скрипт переключается на личные ключи:
+  * сначала используются ПУБЛИЧНЫЕ ключи — список через запятую:
+    --public-api-keys "П1,П2" | env PUBLIC_API_KEYS / PUBLIC_API_KEY |
+    config.json ("public_api_keys": ["...", "..."] или "public_api_key": "...");
+    дневной лимит у них не гарантирован: --public-daily-limit, по умолчанию 0 = без лимита.
+    Публичные ключи используются по кругу; ключ, отклонённый API (401/403/402) или
+    выдавший PUBLIC_FAIL_THRESHOLD сетевых сбоев подряд, отключается до конца запуска.
+  * когда все публичные ключи отключены (или не заданы) — скрипт переключается на личные:
     --api-keys "К1,К2" | env KINOPOISK_API_KEYS / KINOPOISK_API_KEY | config.json
   * личные ключи используются по кругу, дневной лимит на каждый (--daily-limit, 500).
   * расход по ключу сверяется с сервером (GET /api/v1/api_keys/{apiKey}, поле
@@ -70,8 +73,8 @@ DETAILS_URL = "/api/v2.2/films/%d"                 # полные данные �
 QUOTA_URL = "/api/v1/api_keys/%s"                  # GET /api/v1/api_keys/{apiKey} — квоты ключа
 
 DAILY_LIMIT = 500           # запросов в день НА КАЖДЫЙ личный ключ
-PUBLIC_DAILY_LIMIT = 0      # дневной лимит публичного ключа; 0 = не ограничиваем
-PUBLIC_FAIL_THRESHOLD = 3   # столько сбоев подряд -> отказ от публичного ключа до конца запуска
+PUBLIC_DAILY_LIMIT = 0      # дневной лимит публичных ключей; 0 = не ограничиваем
+PUBLIC_FAIL_THRESHOLD = 3   # столько сбоев подряд -> отключение публичного ключа до конца запуска
 REQUEST_INTERVAL = 0.25     # пауза между любыми HTTP-запросами (~4 зап/сек, запас до 5/сек)
 NOT_FOUND_TTL_DAYS = 30     # как долго кэшируем отрицательный результат поиска
 YEAR_REUSE_TOLERANCE = 1    # насколько может отличаться год Кинопоиска, чтобы переиспользовать запись
@@ -206,7 +209,7 @@ def fmt_rating(v):
 
 
 # ---------------------------------------------------------------------------
-# API Кинопоиска: публичный ключ + пул личных ключей, лимиты, прокси
+# API Кинопоиска: пул публичных + личных ключей, лимиты, прокси
 # ---------------------------------------------------------------------------
 class QuotaExhausted(Exception):
     pass
@@ -246,10 +249,11 @@ def _as_key_list(v):
 
 
 def load_api_keys(args):
-    """-> (personal_keys, public_key, source_personal, source_public).
+    """-> (personal_keys, public_keys, source_personal, source_public).
 
     Личные:  --api-keys -> env KINOPOISK_API_KEYS / KINOPOISK_API_KEY -> config.json
-    Публичный: --public-api-key -> env PUBLIC_API_KEY -> config.json (public_api_key)
+    Публичные: --public-api-keys -> env PUBLIC_API_KEYS / PUBLIC_API_KEY ->
+               config.json (public_api_keys / public_api_key)
     """
     cfg = _read_config()
 
@@ -266,37 +270,46 @@ def load_api_keys(args):
         if keys:
             source = "config.json"
 
-    pub, pub_source = "", ""
+    raw_pub, pub_source = None, ""
     if args.no_public_key:
         pub_source = "отключён (--no-public-key)"
-    elif args.public_api_key:
-        pub, pub_source = args.public_api_key.strip(), "--public-api-key"
+    elif args.public_api_keys:
+        raw_pub, pub_source = args.public_api_keys, "--public-api-keys"
+    elif os.environ.get("PUBLIC_API_KEYS"):
+        raw_pub, pub_source = os.environ["PUBLIC_API_KEYS"], "env PUBLIC_API_KEYS"
     elif os.environ.get("PUBLIC_API_KEY"):
-        pub, pub_source = os.environ["PUBLIC_API_KEY"].strip(), "env PUBLIC_API_KEY"
+        raw_pub, pub_source = os.environ["PUBLIC_API_KEY"], "env PUBLIC_API_KEY"
     else:
-        v = cfg.get("public_api_key")
-        if isinstance(v, str) and v.strip():
-            pub, pub_source = v.strip(), "config.json"
+        raw_pub = cfg.get("public_api_keys") or cfg.get("public_api_key")
+        if raw_pub:
+            pub_source = "config.json"
+    pub_keys = _as_key_list(raw_pub)
 
-    # дедупликация + публичный ключ не должен дублироваться в личных
+    # дедупликация публичных + публичные ключи не должны дублироваться в личных
+    pub_seen, pub_uniq = set(), []
+    for k in pub_keys:
+        if k not in pub_seen:
+            pub_seen.add(k)
+            pub_uniq.append(k)
     seen, uniq = set(), []
     for k in keys:
-        if k not in seen and k != pub:
+        if k not in seen and k not in pub_seen:
             seen.add(k)
             uniq.append(k)
-    return uniq, pub, source, pub_source
+    return uniq, pub_uniq, source, pub_source
 
 
 class ApiPool:
-    """Пул ключей: сначала публичный, затем личные по кругу. Учёт лимитов в БД
-    плюс сверка с сервером (GET /api/v1/api_keys/{apiKey}, dailyQuota)."""
+    """Пул ключей: сначала публичные (по кругу), затем личные по кругу. Учёт лимитов
+    в БД плюс сверка с сервером (GET /api/v1/api_keys/{apiKey}, dailyQuota)."""
 
-    def __init__(self, conn, keys, public_key=None, daily_limit=DAILY_LIMIT,
+    def __init__(self, conn, keys, public_keys=None, daily_limit=DAILY_LIMIT,
                  public_daily_limit=PUBLIC_DAILY_LIMIT, proxy=None, verbose=False):
         self.conn = conn
         self.personal = list(keys)
-        self.public_key = public_key or None
-        self.keys = ([self.public_key] if self.public_key else []) + self.personal
+        self.public_keys = list(public_keys or [])
+        self.public_set = set(self.public_keys)
+        self.keys = self.public_keys + self.personal
         self.daily_limit = daily_limit
         self.public_daily_limit = public_daily_limit
         self.proxy = proxy.rstrip("/") + "/" if proxy else None
@@ -305,9 +318,10 @@ class ApiPool:
 
         self.used = {}
         self.bad = set()            # ключи, отключённые в этом запуске (401/403/402/сбои)
-        self.public_off = False
-        self.public_fails = 0
+        self.public_off = set()     # отключённые публичные ключи
+        self.public_fails = {}      # ключ -> число сетевых сбоев подряд
         self.public_requests = 0
+        self.public_rr = 0          # round-robin по публичным ключам
         self.rr_index = 0
         self.direct_fails = 0       # для автоматического переключения на прокси
         self.http_requests = 0
@@ -319,12 +333,12 @@ class ApiPool:
                     self.used[k] = row["count"]
                     if row["disabled"]:
                         self.bad.add(k)
-                        if k == self.public_key:
-                            self.public_off = True
+                        if k in self.public_set:
+                            self.public_off.add(k)
 
     # -- лимиты / выбор ключа -------------------------------------------------
     def is_public(self, key):
-        return self.public_key is not None and key == self.public_key
+        return key in self.public_set
 
     def limit_for(self, key):
         return self.public_daily_limit if self.is_public(key) else self.daily_limit
@@ -359,18 +373,24 @@ class ApiPool:
             (self.today, _key_id(key), self._kind(key), self.used.get(key, 0)))
         self.conn.commit()
         if self.is_public(key):
-            self._public_off(reason)
+            self._public_off(key, reason)
 
-    def _public_off(self, reason):
-        if not self.public_off:
-            self.public_off = True
-            print(f"   ! публичный ключ больше не используется ({reason}) — "
-                  f"перехожу на личные ключи ({len(self.personal)} шт.)", flush=True)
+    def _public_off(self, key, reason):
+        """Отключает один публичный ключ. Сигналит, когда публичные кончатся."""
+        self.public_off.add(key)
+        live = sum(1 for k in self.public_keys if k not in self.public_off)
+        if live:
+            print(f"   ! публичный ключ …{_key_id(key)} отключён ({reason}) — "
+                  f"остальных публичных: {live}", flush=True)
+        else:
+            print(f"   ! публичный ключ …{_key_id(key)} отключён ({reason}) — все публичные "
+                  f"ключи отключены, перехожу на личные ключи ({len(self.personal)} шт.)",
+                  flush=True)
 
-    def _public_fail(self):
-        self.public_fails += 1
-        if self.public_fails >= PUBLIC_FAIL_THRESHOLD:
-            self._public_off(f"{self.public_fails} сбоев подряд")
+    def _public_fail(self, key):
+        self.public_fails[key] = self.public_fails.get(key, 0) + 1
+        if self.public_fails[key] >= PUBLIC_FAIL_THRESHOLD:
+            self._public_off(key, f"{self.public_fails[key]} сбоев подряд")
 
     def _exhaust(self, key):
         lim = self.limit_for(key)
@@ -449,15 +469,18 @@ class ApiPool:
         return confirmed
 
     def next_key(self):
-        """Публичный ключ (пока жив), затем личные по кругу; None — все недоступны."""
-        if self.public_key and not self.public_off and self.public_key not in self.bad \
-                and self._has_quota(self.public_key):
-            return self.public_key
-        n = len(self.personal)
+        """Публичные ключи по кругу (пока живы), затем личные по кругу; None — все недоступны."""
+        n = len(self.public_keys)
         for i in range(n):
-            k = self.personal[(self.rr_index + i) % n]
+            k = self.public_keys[(self.public_rr + i) % n]
+            if k not in self.bad and k not in self.public_off and self._has_quota(k):
+                self.public_rr = (self.public_rr + i + 1) % n
+                return k
+        m = len(self.personal)
+        for i in range(m):
+            k = self.personal[(self.rr_index + i) % m]
             if k not in self.bad and self._has_quota(k):
-                self.rr_index = (self.rr_index + i + 1) % n
+                self.rr_index = (self.rr_index + i + 1) % m
                 return k
         return None
 
@@ -489,12 +512,12 @@ class ApiPool:
                     if base == API_BASE:
                         self.direct_fails = 0
                     if self.is_public(key):
-                        self.public_fails = 0
+                        self.public_fails[key] = 0
                     return data
                 except urllib.error.HTTPError as e:
                     last_status = f"http{e.code}"
                     if self.is_public(key):
-                        self._public_fail()
+                        self._public_fail(key)
                     if e.code in (401, 403):        # не тот ключ/забанен — следующий ключ
                         self._disable(key, last_status)
                         rotate = True
@@ -520,7 +543,7 @@ class ApiPool:
                     if base == API_BASE:
                         self.direct_fails += 1
                     if self.is_public(key):
-                        self._public_fail()
+                        self._public_fail(key)
                     last_status = "net"
                     if attempt == 1:
                         time.sleep(1.5 * attempt)
@@ -1202,13 +1225,14 @@ def main(argv=None):
     ap.add_argument("--api-keys", "--api-key", dest="api_keys", default=None,
                     help="личные ключ(и) API через запятую (иначе env KINOPOISK_API_KEYS/"
                          "KINOPOISK_API_KEY / config.json)")
-    ap.add_argument("--public-api-key", default=None,
-                    help="публичный ключ API (иначе env PUBLIC_API_KEY / config.json); "
-                         "используется первым")
+    ap.add_argument("--public-api-keys", "--public-api-key", dest="public_api_keys",
+                    default=None,
+                    help="публичные ключ(и) API через запятую (иначе env PUBLIC_API_KEYS / "
+                         "PUBLIC_API_KEY / config.json); используются первыми")
     ap.add_argument("--public-daily-limit", type=int, default=PUBLIC_DAILY_LIMIT,
                     help="дневной лимит публичного ключа (0 = без лимита, по умолчанию 0)")
     ap.add_argument("--no-public-key", action="store_true",
-                    help="не использовать публичный ключ, только личные")
+                    help="не использовать публичные ключи, только личные")
     ap.add_argument("--kp-only", action="store_true",
                     help="только KP-рейтинги: не делать второй запрос за IMDb")
     ap.add_argument("--proxy", default=None,
@@ -1247,21 +1271,24 @@ def main(argv=None):
 
     # --- БД, ключи ----------------------------------------------------------
     conn = open_db(args.db)
-    keys, public_key, key_src, pub_src = load_api_keys(args)
+    keys, public_keys, key_src, pub_src = load_api_keys(args)
 
     pool = None
     if not args.dry_run:
-        if keys or public_key:
-            pool = ApiPool(conn, keys, public_key=public_key, daily_limit=args.daily_limit,
+        if keys or public_keys:
+            pool = ApiPool(conn, keys, public_keys=public_keys, daily_limit=args.daily_limit,
                            public_daily_limit=args.public_daily_limit,
                            proxy=args.proxy, verbose=args.verbose)
             pub_lim = ("без дневного лимита" if args.public_daily_limit <= 0
                        else f"{args.public_daily_limit}/день")
-            print(f"-- API: публичный ключ …{_key_id(public_key)} ({pub_lim})" if public_key
-                  else "-- API: публичный ключ не задан")
+            if public_keys:
+                ids = ", ".join("…" + _key_id(k) for k in public_keys)
+                print(f"-- API: публичных ключей: {len(public_keys)} ({pub_lim}): {ids}")
+            else:
+                print("-- API: публичные ключи не заданы")
             print(f"   личных ключей: {len(keys)} (источник: {key_src or '—'}) | "
                   f"по {args.daily_limit}/день, бюджет {len(keys) * args.daily_limit}"
-                  + (f" | публичный: {pub_src}" if public_key else ""))
+                  + (f" | публичные: {pub_src}" if public_keys else ""))
             exhausted = pool.sync_quotas()   # сверка расхода с сервером до первого запроса
             if exhausted:
                 print(f"   сервер подтвердил исчерпание дневной квоты: {exhausted} из {len(pool.keys)}")
